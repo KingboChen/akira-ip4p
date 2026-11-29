@@ -1,4 +1,4 @@
-name: Build IP4P release
+name: Build akira-ip4p release
 
 on:
   workflow_dispatch:
@@ -136,7 +136,7 @@ jobs:
           mkdir -p build/tests
           c++ -std=c++23 -Wall -Wextra -Werror -Iinclude -Itests \
             tests/test_main.cpp tests/test_wireguard_endpoint.cpp \
-            source/core/net/wireguard_endpoint.cpp \
+            source/network/wireguard_endpoint.cpp \
             -o build/tests/ip4p_tests
           ./build/tests/ip4p_tests
 
@@ -152,22 +152,22 @@ jobs:
       - name: Build Akira NRO
         if: steps.release-check.outputs.needed == 'true'
         shell: bash
-        run: make build CLOUD=false BUILD_CHANNEL=release VERSION_PRERELEASE="ip4p.$RELEASE_REVISION"
+        run: make build-nx CLOUD=false BUILD_CHANNEL=release VERSION_PRERELEASE="ip4p.$RELEASE_REVISION"
 
       - name: Publish NRO release
         if: steps.release-check.outputs.needed == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          test -s build/akira.nro
+          test -s build/arisa-nx/akira.nro
           mkdir -p dist
-          cp build/akira.nro dist/akira-ip4p.nro
+          cp build/arisa-nx/akira.nro dist/akira-ip4p.nro
           NRO_SIZE=$(stat -c '%s' dist/akira-ip4p.nro)
           NRO_SHA256=$(sha256sum dist/akira-ip4p.nro | cut -d' ' -f1)
           (cd dist && sha256sum akira-ip4p.nro > SHA256SUMS)
 
           cat > dist/release-notes.md <<EOF
-          ## Akira IP4P $UPSTREAM_VERSION（修订 $RELEASE_REVISION）
+          ## akira-ip4p $UPSTREAM_VERSION（修订 $RELEASE_REVISION）
 
           基于 chiaki-ng/akira 的 IP4P 分支，由 GitHub Actions 自动测试和构建。
 
@@ -200,14 +200,14 @@ jobs:
           if [[ "$RELEASE_EXISTS" == "true" ]]; then
             gh release upload "$RELEASE_TAG" dist/akira-ip4p.nro dist/SHA256SUMS --clobber
             gh release edit "$RELEASE_TAG" \
-              --title "Akira IP4P $RELEASE_TAG" \
+              --title "akira-ip4p $RELEASE_TAG" \
               --notes-file dist/release-notes.md \
               --prerelease=false \
               --latest
           else
             gh release create "$RELEASE_TAG" dist/akira-ip4p.nro dist/SHA256SUMS \
               --target "$AUTOMATION_SHA" \
-              --title "Akira IP4P $RELEASE_TAG" \
+              --title "akira-ip4p $RELEASE_TAG" \
               --notes-file dist/release-notes.md \
               --latest
           fi

@@ -1,13 +1,13 @@
-# Akira IP4P
+# akira-ip4p
 
-> 基于 [chiaki-ng/akira](https://github.com/chiaki-ng/akira) 的个人分支，增加 WireGuard IP4P Endpoint 支持，并通过 GitHub Actions 自动同步、测试、构建和发布。这里发布的 NRO 不是上游官方版本。
+**akira-ip4p 是运行在 Nintendo Switch 上的 PlayStation Remote Play 客户端。** 它基于 [chiaki-ng/akira](https://github.com/chiaki-ng/akira)，新增 WireGuard NATMap IP4P Endpoint 支持：即使 Switch 没有 IPv6 地址，也能通过 IPv4 DNS 查询域名的 AAAA 记录，自动获得 WireGuard 服务器的公网 IPv4 地址和端口。GitHub Actions 会自动同步上游、运行测试并发布可安装的 NRO；这里发布的版本不是上游官方版本。
 
 ![HOS-Supported](https://img.shields.io/badge/HOS_Version-23.1.0-green) ![Atmosphere](https://img.shields.io/badge/Atmosphere-1.12.1-cyan) ![libnx](https://img.shields.io/badge/libnx-4.12.0-magenta) [![chiaki-ng discord](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Fv10%2Finvites%2FtAMbRuwXDH%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&label=chiaki-ng%20discord&logo=discord&color=5865F2)](https://discord.gg/tAMbRuwXDH)
 
 ## 下载与安装
 
-1. 打开[最新正式版](https://github.com/KingboChen/akira/releases/latest)，或直接下载 [akira-ip4p.nro](https://github.com/KingboChen/akira/releases/latest/download/akira-ip4p.nro)。
-2. 同时可下载 [SHA256SUMS](https://github.com/KingboChen/akira/releases/latest/download/SHA256SUMS) 核对文件完整性；每个 Release 正文也列出了 NRO 的 SHA-256。
+1. 打开[最新正式版](https://github.com/KingboChen/akira-ip4p/releases/latest)，或直接下载 [akira-ip4p.nro](https://github.com/KingboChen/akira-ip4p/releases/latest/download/akira-ip4p.nro)。
+2. 同时可下载 [SHA256SUMS](https://github.com/KingboChen/akira-ip4p/releases/latest/download/SHA256SUMS) 核对文件完整性；每个 Release 正文也列出了 NRO 的 SHA-256。
 3. 将 NRO 复制到 Switch TF 卡的 `/switch/` 目录或已有的 Akira 目录，通过 hbmenu 启动。升级前建议备份 `/switch/akira/wg0.conf`。
 
 ## 此分支的修改
@@ -50,7 +50,7 @@ Endpoint = 2001::0355:0101:0101
 - `1.0.5`：构建时对应的上游 Akira 版本。
 - `ip4p.1`：此分支在该上游版本上的第 1 个发布修订。
 
-上游提交、NRO 大小和 SHA-256 会写在对应的 Release 正文，标签不再混入难以阅读的提交哈希。相同上游与自动化内容重复运行不会重复发版；上游或 IP4P 内容变化时会递增修订号，并将新版本设为 **Latest**。每天 02:17 UTC 自动检查上游，也可以手动运行 `Build IP4P release` 工作流。
+上游提交、NRO 大小和 SHA-256 会写在对应的 Release 正文，标签不再混入难以阅读的提交哈希。相同上游与自动化内容重复运行不会重复发版；上游或 IP4P 内容变化时会递增修订号，并将新版本设为 **Latest**。每天 02:17 UTC 自动检查上游，也可以手动运行 `Build akira-ip4p release` 工作流。
 
 ---
 

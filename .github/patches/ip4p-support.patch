@@ -1,20 +1,20 @@
 diff --git a/Makefile b/Makefile
-index 44f4bb3e82d05f5576161d76ec073da0a9f1b61d..b1716ee308d5006a38ea61a2b97e8f8fc8d0cd8a 100644
+index 8ee5f5d..1df1cc5 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -54,6 +54,7 @@ TEST_BIN     := $(CURDIR)/build/tests/psn_tests
- TEST_SRC     := $(wildcard $(CURDIR)/tests/*.cpp) \
+@@ -206,6 +206,7 @@ TEST_SRC     := $(wildcard $(CURDIR)/tests/*.cpp) \
+                 $(CURDIR)/source/app/strings.cpp \
                  $(CURDIR)/source/cloud/models.cpp \
                  $(CURDIR)/source/cloud/library_listing.cpp \
-+                $(CURDIR)/source/core/net/wireguard_endpoint.cpp \
++                $(CURDIR)/source/network/wireguard_endpoint.cpp \
                  $(CURDIR)/source/cloud/game_actions.cpp \
                  $(CURDIR)/source/cloud/launch_checks.cpp \
-                 $(CURDIR)/source/cloud/start_steps.cpp \
-diff --git a/include/core/net/wireguard_endpoint.hpp b/include/core/net/wireguard_endpoint.hpp
+                 $(CURDIR)/source/cloud/library_status.cpp \
+diff --git a/include/network/wireguard_endpoint.hpp b/include/network/wireguard_endpoint.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..79a7d31052b08d2ce99042f7323f4b1f7b8e8968
+index 0000000..79a7d31
 --- /dev/null
-+++ b/include/core/net/wireguard_endpoint.hpp
++++ b/include/network/wireguard_endpoint.hpp
 @@ -0,0 +1,38 @@
 +#ifndef AKIRA_WIREGUARD_ENDPOINT_HPP
 +#define AKIRA_WIREGUARD_ENDPOINT_HPP
@@ -54,11 +54,11 @@ index 0000000000000000000000000000000000000000..79a7d31052b08d2ce99042f7323f4b1f
 +} // namespace akira::net
 +
 +#endif // AKIRA_WIREGUARD_ENDPOINT_HPP
-diff --git a/include/core/wireguard_manager.hpp b/include/core/wireguard_manager.hpp
-index 7cbe5c3016173dce90fd3264200f0c795f897b9a..55a349bd23ec91937ad786ae5135ede51dd250d4 100644
---- a/include/core/wireguard_manager.hpp
-+++ b/include/core/wireguard_manager.hpp
-@@ -47,6 +47,7 @@ private:
+diff --git a/include/network/wireguard_manager.hpp b/include/network/wireguard_manager.hpp
+index 555d02e..6b57fa9 100644
+--- a/include/network/wireguard_manager.hpp
++++ b/include/network/wireguard_manager.hpp
+@@ -61,6 +61,7 @@ private:
      WgTunnel* tunnel = nullptr;
      WgConfig config = {};
      bool configLoaded = false;
@@ -66,13 +66,13 @@ index 7cbe5c3016173dce90fd3264200f0c795f897b9a..55a349bd23ec91937ad786ae5135ede5
      bool connecting = false;
      std::atomic<bool> connected{false};
      std::string lastError;
-diff --git a/source/core/net/wireguard_endpoint.cpp b/source/core/net/wireguard_endpoint.cpp
+diff --git a/source/network/wireguard_endpoint.cpp b/source/network/wireguard_endpoint.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d92d19ba2d8e712be0a4943cc38664dae9dce49a
+index 0000000..8dd7d9e
 --- /dev/null
-+++ b/source/core/net/wireguard_endpoint.cpp
++++ b/source/network/wireguard_endpoint.cpp
 @@ -0,0 +1,361 @@
-+#include "core/net/wireguard_endpoint.hpp"
++#include "network/wireguard_endpoint.hpp"
 +
 +#include <algorithm>
 +#include <arpa/inet.h>
@@ -433,102 +433,102 @@ index 0000000000000000000000000000000000000000..d92d19ba2d8e712be0a4943cc38664da
 +}
 +
 +} // namespace akira::net
-diff --git a/source/core/wireguard_manager.cpp b/source/core/wireguard_manager.cpp
-index 987a8dd1dbb514b74de61ea8b219a394b5859614..57a6797750f3fbd8986b5476fc21ac50981147cb 100644
---- a/source/core/wireguard_manager.cpp
-+++ b/source/core/wireguard_manager.cpp
+diff --git a/source/network/wireguard_manager.cpp b/source/network/wireguard_manager.cpp
+index d793d60..6127344 100644
+--- a/source/network/wireguard_manager.cpp
++++ b/source/network/wireguard_manager.cpp
 @@ -2,6 +2,7 @@
- #include "core/settings_manager.hpp"
- #include "core/chiaki_core.hpp"
- #include "core/net/tunnel_stack.hpp"
-+#include "core/net/wireguard_endpoint.hpp"
+ #include "settings/developer_settings.hpp"
+ #include "play/chiaki_core.hpp"
+ #include "network/tunnel_stack.hpp"
++#include "network/wireguard_endpoint.hpp"
  #include <algorithm>
  #include <array>
  #include <format>
-@@ -63,7 +64,6 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+@@ -65,7 +66,6 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
      std::string line;
      std::string section;
      std::string privateKey, publicKey, endpoint, address, presharedKey;
 -    uint16_t port = 51820;
      uint16_t keepalive = 25;
      uint16_t mtu = WG_DEFAULT_MTU;
-     std::vector<akira::net::RoutingNetworkProvider::Prefix> allowed;
-@@ -118,18 +118,8 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+     std::vector<RoutingNetworkProvider::Prefix> allowed;
+@@ -120,18 +120,8 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
              publicKey = parseValue(line);
-             brls::Logger::info("WG: found PublicKey");
+             log::info("WG: found PublicKey");
          } else if (line.find("Endpoint") != std::string::npos) {
 -            std::string ep = parseValue(line);
--            brls::Logger::info("WG: found Endpoint: {}", ep);
+-            log::info("WG: found Endpoint: {}", ep);
 -            size_t colonPos = ep.rfind(':');
 -            if (colonPos != std::string::npos) {
 -                endpoint = ep.substr(0, colonPos);
 -                std::string portStr = ep.substr(colonPos + 1);
--                brls::Logger::info("WG: parsing port: {}", portStr);
+-                log::info("WG: parsing port: {}", portStr);
 -                port = static_cast<uint16_t>(std::stoi(portStr));
 -            } else {
 -                endpoint = ep;
 -            }
--            brls::Logger::info("WG: endpoint={} port={}", endpoint, port);
+-            log::info("WG: endpoint={} port={}", endpoint, port);
 +            endpoint = parseValue(line);
-+            brls::Logger::info("WG: found Endpoint: {}", endpoint);
++            log::info("WG: found Endpoint: {}", endpoint);
          } else if (line.find("Address") != std::string::npos) {
              address = parseValue(line);
-             brls::Logger::info("WG: found Address: {}", address);
-@@ -172,6 +162,15 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+             log::info("WG: found Address: {}", address);
+@@ -174,6 +164,15 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
          return false;
      }
  
 +    auto parsedEndpoint = akira::net::parseWireGuardEndpoint(endpoint);
 +    if (!parsedEndpoint) {
 +        lastError = "Invalid Endpoint format";
-+        brls::Logger::error("WG: {}", lastError);
++        log::error("WG: {}", lastError);
 +        return false;
 +    }
 +    if (parsedEndpoint->fromIp4p)
-+        brls::Logger::info("WG: resolved IP4P endpoint to {}:{}", parsedEndpoint->host, parsedEndpoint->port);
++        log::info("WG: resolved IP4P endpoint to {}:{}", parsedEndpoint->host, parsedEndpoint->port);
 +
-     brls::Logger::info("WG: decoding private key");
+     log::info("WG: decoding private key");
      if (wg_key_from_base64(cfg.private_key, privateKey.c_str()) != 0) {
          lastError = "Invalid PrivateKey format";
-@@ -192,9 +191,9 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+@@ -194,9 +193,9 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
          return false;
      }
  
--    brls::Logger::info("WG: setting endpoint host: {}", endpoint);
+-    log::info("WG: setting endpoint host: {}", endpoint);
 -    strncpy(cfg.endpoint_host, endpoint.c_str(), sizeof(cfg.endpoint_host) - 1);
 -    cfg.endpoint_port = port;
-+    brls::Logger::info("WG: setting endpoint host: {}", parsedEndpoint->host);
++    log::info("WG: setting endpoint host: {}", parsedEndpoint->host);
 +    strncpy(cfg.endpoint_host, parsedEndpoint->host.c_str(), sizeof(cfg.endpoint_host) - 1);
 +    cfg.endpoint_port = parsedEndpoint->port;
      cfg.keepalive_interval = keepalive;
      cfg.mtu = mtu;
      if (!presharedKey.empty()) {
-@@ -209,6 +208,7 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+@@ -211,6 +210,7 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
          cfg.has_preshared_key = 0;
      }
  
 +    configHasIp4p = parsedEndpoint->fromIp4p;
      tunnelIP = address;
      allowedIps = std::move(allowed);
-     brls::Logger::info("WG: parseConfigFile completed successfully");
-@@ -241,7 +241,7 @@ bool WireGuardManager::connect() {
+     log::info("WG: parseConfigFile completed successfully");
+@@ -243,7 +243,7 @@ bool WireGuardManager::connect() {
              return false;
          }
  
 -        if (!configLoaded) {
 +        if (!configLoaded || configHasIp4p) {
-             brls::Logger::info("WG: parsing config file");
+             log::info("WG: parsing config file");
              if (!parseConfigFile(CONFIG_PATH, config)) {
-                 brls::Logger::error("WG: parseConfigFile failed: {}", lastError);
+                 log::error("WG: parseConfigFile failed: {}", lastError);
 diff --git a/tests/test_wireguard_endpoint.cpp b/tests/test_wireguard_endpoint.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..276ef5def096e9bd21fb61eae1b5c71c216d7e39
+index 0000000..a3872b7
 --- /dev/null
 +++ b/tests/test_wireguard_endpoint.cpp
 @@ -0,0 +1,133 @@
 +#include "test_util.hpp"
 +
-+#include "core/net/wireguard_endpoint.hpp"
++#include "network/wireguard_endpoint.hpp"
 +
 +#include <cstdint>
 +#include <string>
@@ -660,7 +660,7 @@ index 0000000000000000000000000000000000000000..276ef5def096e9bd21fb61eae1b5c71c
 +    CHECK(!parseDnsAaaaResponse(loop, 0x1234));
 +}
 diff --git a/website/docs/advanced/wireguard.md b/website/docs/advanced/wireguard.md
-index 6481beef1d5f2c8cb254b9ff7159b57f70a28f5a..01e84e14234c29aac271b835fc3c8f419f8acc44 100644
+index 6481bee..01e84e1 100644
 --- a/website/docs/advanced/wireguard.md
 +++ b/website/docs/advanced/wireguard.md
 @@ -47,8 +47,24 @@ Endpoint = <YOUR WG ENDPOINT HERE>:57820
