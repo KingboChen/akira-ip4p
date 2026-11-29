@@ -60,10 +60,13 @@ jobs:
           echo "GH_REPO=$GH_REPO" >> "$GITHUB_ENV"
 
           UPSTREAM_SHA=$(git rev-parse upstream/master)
-          VERSION_MAJOR=$(sed -n 's/^set(VERSION_MAJOR "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
-          VERSION_MINOR=$(sed -n 's/^set(VERSION_MINOR "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
-          VERSION_PATCH=$(sed -n 's/^set(VERSION_PATCH "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
-          UPSTREAM_VERSION="$VERSION_MAJOR.$VERSION_MINOR.$VERSION_PATCH"
+          UPSTREAM_VERSION=$(sed -n 's/^set(AKIRA_VERSION_NX "\([^"]*\)")$/\1/p' cmake/version.cmake)
+          if [[ -z "$UPSTREAM_VERSION" ]]; then
+            VERSION_MAJOR=$(sed -n 's/^set(VERSION_MAJOR "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
+            VERSION_MINOR=$(sed -n 's/^set(VERSION_MINOR "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
+            VERSION_PATCH=$(sed -n 's/^set(VERSION_PATCH "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
+            UPSTREAM_VERSION="$VERSION_MAJOR.$VERSION_MINOR.$VERSION_PATCH"
+          fi
           if [[ ! "$UPSTREAM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Cannot determine upstream version" >&2
             exit 1
