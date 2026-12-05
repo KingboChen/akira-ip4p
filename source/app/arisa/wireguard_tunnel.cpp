@@ -40,6 +40,11 @@ void WireGuardTunnel::disconnect()
     services.wireGuard.disconnect();
 }
 
+auto WireGuardTunnel::endpointChanged() -> bool
+{
+    return services.wireGuard.endpointChanged();
+}
+
 void WireGuardTunnel::restartSearch()
 {
     services.discovery.restartSearch();

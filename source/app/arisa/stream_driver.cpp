@@ -21,6 +21,7 @@
 #include "app/notifier.hpp"
 #include "app/strings.hpp"
 #include "consoles/console_actions.hpp"
+#include "consoles/discovery_manager.hpp"
 #include "consoles/host.hpp"
 #include "consoles/host_catalog.hpp"
 #include "log/app_log.hpp"
@@ -685,6 +686,40 @@ void StreamDriver::restart()
     connection->leave(false);
     stop();
     reconnect();
+}
+
+void StreamDriver::restartWithTunnel()
+{
+    if (!connection || !host || host->isCloud())
+        return;
+    log::info("[ARISA] restarting WireGuard before reconnecting the stream");
+    intentionalDisconnect = true;
+    connection->leave(false);
+    stop();
+    if (!services.wireGuard.configExists())
+    {
+        reconnect();
+        return;
+    }
+
+    services.dispatcher.runOnWorker([weak = weak_from_this(), &wireGuard = services.wireGuard,
+                                        &ui = services.dispatcher] {
+        wireGuard.disconnect();
+        const bool up = wireGuard.connect();
+        ui.post([weak, up] {
+            const auto self = weak.lock();
+            if (!self)
+                return;
+            if (!up)
+            {
+                self->notifier.notify(self->services.strings.format(
+                    "akira/network/wg_error", self->services.wireGuard.getLastError()));
+                return;
+            }
+            self->services.discovery.restartSearch();
+            self->reconnect();
+        });
+    });
 }
 
 void StreamDriver::goHome()

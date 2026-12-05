@@ -38,6 +38,8 @@ public:
     void setDiscoverySubnets(const std::string& value) { subnets = value; }
     const std::vector<Ipv4Address>& customDnsServers() const { return dnsServers; }
     void setCustomDnsServers(std::vector<Ipv4Address> servers);
+    const std::string& wireGuardBypassSsid() const { return bypassSsid; }
+    void setWireGuardBypassSsid(const std::string& value) { bypassSsid = value; }
 
     bool autoReconnect() const { return reconnect; }
     void setAutoReconnect(bool enabled) { reconnect = enabled; }
@@ -57,6 +59,7 @@ private:
     int guessSocks = 120;
     std::string subnets;
     std::vector<Ipv4Address> dnsServers;
+    std::string bypassSsid;
     bool reconnect = true;
     int companion = 8080;
 };

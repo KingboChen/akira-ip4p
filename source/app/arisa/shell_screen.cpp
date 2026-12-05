@@ -45,6 +45,7 @@
 #include "app/arisa/link_code.hpp"
 #include "app/arisa/header.hpp"
 #include "network/ui/network_facts_row.hpp"
+#include "network/ui/tunnel_section.hpp"
 #include "app/arisa/notice_toast.hpp"
 #include "app/arisa/rail.hpp"
 #include "app/version.hpp"
@@ -236,8 +237,14 @@ auto ShellScreen::pageContent(ShellModel::Page shown) const -> composition::Elem
     if (shown == ShellModel::Page::Trophies && parts->trophies)
         return composition::Element(trophies::ui::TrophiesScreen(*parts->trophies, *strings))
             .id(composition::ElementKey{ "shell.trophies" });
-    return composition::Element(consoles::ui::ConsoleGrid(*parts->shelf, *parts->consoles, parts->recent, *strings))
-        .id(composition::ElementKey{ "shell.consoles" });
+    composition::Element grid =
+        composition::Element(consoles::ui::ConsoleGrid(*parts->shelf, *parts->consoles, parts->recent, *strings))
+            .id(composition::ElementKey{ "shell.consoles" });
+    if (parts->settings.tunnel)
+        return components::VStack(components::VStackOptions{ .spacing = theme::Space{ pageSpacing } },
+            network::ui::TunnelSection(*parts->settings.tunnel, *strings, "home-tunnel"),
+            std::move(grid).frame({ .max_width = composition::infinity, .max_height = composition::infinity }));
+    return grid;
 }
 
 auto ShellScreen::railBand(RailEdge edge) -> float

@@ -206,6 +206,7 @@ TEST_SRC     := $(wildcard $(CURDIR)/tests/*.cpp) \
                 $(CURDIR)/source/app/strings.cpp \
                 $(CURDIR)/source/cloud/models.cpp \
                 $(CURDIR)/source/cloud/library_listing.cpp \
+                $(CURDIR)/source/network/wireguard_endpoint.cpp \
                 $(CURDIR)/source/cloud/game_actions.cpp \
                 $(CURDIR)/source/cloud/launch_checks.cpp \
                 $(CURDIR)/source/cloud/library_status.cpp \

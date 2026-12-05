@@ -1,0 +1,112 @@
+name: Ask Copilot to repair upstream synchronization
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Check before the existing 02:17 UTC release job.
+    - cron: '47 1 * * *'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: copilot-upstream
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.COPILOT_PAT || secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Test whether upstream patches still apply
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/chiaki-ng/akira.git
+          git fetch upstream master
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Upstream is already synchronized; no Copilot task needed."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+          git checkout --detach upstream/master
+          git checkout "$GITHUB_SHA" -- \
+            .github/patches/ip4p-support.patch \
+            .github/patches/connection-recovery.patch \
+            .github/patches/ssid-policy.patch
+          if git apply --3way .github/patches/ip4p-support.patch && \
+             git apply --3way .github/patches/connection-recovery.patch && \
+             git apply --3way .github/patches/ssid-policy.patch; then
+            echo "All three patches apply cleanly; the release workflow can synchronize upstream."
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Upstream requires AI-assisted patch adaptation."
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create upstream repair issue
+        if: steps.upstream.outputs.needed == 'true' && steps.upstream.outputs.conflict == 'true'
+        id: issue
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh label create ai-upstream --color 5319E7 --description 'AI-assisted upstream synchronization' --force
+          gh label create ai-copilot --color 0E8A16 --description 'Assign this issue to Copilot coding agent' --force
+
+          EXISTING=$(gh issue list --state open --label ai-upstream --limit 100 --json number,body | jq -r \
+            --arg marker "<!-- upstream-sha: $UPSTREAM_SHA -->" \
+            '.[] | select(.body | contains($marker)) | .number' | head -n 1)
+          if [[ -n "$EXISTING" ]]; then
+            echo "number=$EXISTING" >> "$GITHUB_OUTPUT"
+            echo "Open issue #$EXISTING already covers upstream $UPSTREAM_SHA."
+            exit 0
+          fi
+
+          ISSUE_URL=$(gh issue create --label ai-upstream \
+            --title "Adapt IP4P patches for upstream ${UPSTREAM_SHA:0:7}" \
+            --body-file - <<EOF
+          Copilot coding agent: integrate \`chiaki-ng/akira@$UPSTREAM_SHA\` and repair the IP4P patches.
+
+          ## Required outcome
+
+          - Create a pull request targeting \`master\`; do not push directly to \`master\` or merge the PR.
+          - Preserve all IP4P, WireGuard recovery, SSID bypass, DDNS tracking, and reconnection behavior described in README.md.
+          - Reconcile upstream changes with \`.github/patches/ip4p-support.patch\`, \`.github/patches/connection-recovery.patch\`, and \`.github/patches/ssid-policy.patch\`.
+          - Update the patch files so future clean upstream synchronization remains possible.
+          - Run the focused C++ tests from \`.github/workflows/ip4p-release.yml\` and the relevant CI builds.
+          - Do not change release tags, publish releases, alter secrets, or weaken workflow permissions.
+          - If a behavior cannot be preserved safely, stop and document the blocker instead of guessing.
+
+          Upstream commit: https://github.com/chiaki-ng/akira/commit/$UPSTREAM_SHA
+
+          <!-- upstream-sha: $UPSTREAM_SHA -->
+          EOF
+          )
+          ISSUE_NUMBER=$(printf '%s' "$ISSUE_URL" | sed -n 's#.*/issues/\([0-9][0-9]*\).*#\1#p')
+          test -n "$ISSUE_NUMBER"
+          echo "number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Created issue #$ISSUE_NUMBER for upstream $UPSTREAM_SHA."
+
+      - name: Start Copilot coding agent
+        if: steps.upstream.outputs.needed == 'true' && steps.upstream.outputs.conflict == 'true'
+        uses: ./.github/actions/assign-copilot
+        with:
+          issue-number: ${{ steps.issue.outputs.number }}
+          token: ${{ secrets.COPILOT_PAT || secrets.GITHUB_TOKEN }}

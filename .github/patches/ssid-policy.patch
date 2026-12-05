@@ -1,0 +1,747 @@
+diff --git a/include/network/network_settings.hpp b/include/network/network_settings.hpp
+index 060cd97..274b544 100644
+--- a/include/network/network_settings.hpp
++++ b/include/network/network_settings.hpp
+@@ -38,6 +38,8 @@ public:
+     void setDiscoverySubnets(const std::string& value) { subnets = value; }
+     const std::vector<Ipv4Address>& customDnsServers() const { return dnsServers; }
+     void setCustomDnsServers(std::vector<Ipv4Address> servers);
++    const std::string& wireGuardBypassSsid() const { return bypassSsid; }
++    void setWireGuardBypassSsid(const std::string& value) { bypassSsid = value; }
+ 
+     bool autoReconnect() const { return reconnect; }
+     void setAutoReconnect(bool enabled) { reconnect = enabled; }
+@@ -57,6 +59,7 @@ private:
+     int guessSocks = 120;
+     std::string subnets;
+     std::vector<Ipv4Address> dnsServers;
++    std::string bypassSsid;
+     bool reconnect = true;
+     int companion = 8080;
+ };
+diff --git a/include/network/ui/tunnel_control.hpp b/include/network/ui/tunnel_control.hpp
+index 2e94f03..55eda50 100644
+--- a/include/network/ui/tunnel_control.hpp
++++ b/include/network/ui/tunnel_control.hpp
+@@ -4,18 +4,21 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ #include <arisa/composition/observable.hpp>
+ 
+ #include "app/ui_window.hpp"
+ #include "network/tunnel_recovery.hpp"
++#include "network/wireguard_network_policy.hpp"
+ 
+ namespace akira::app {
+ class UiDispatcher;
+ }
+ 
+ namespace akira::network {
++class NetworkSettings;
+ class Tunnel;
+ }
+ 
+@@ -27,14 +30,17 @@ public:
+         bool configured = false;
+         bool connecting = false;
+         bool connected = false;
++        bool bypassed = false;
+         std::string address;
+         std::string error;
++        std::string ssid;
+ 
+         friend bool operator==(const Status&, const Status&) = default;
+     };
+ 
+     TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel);
+     TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel, app::UiWindow& window);
++    TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel, app::UiWindow& window, NetworkSettings& settings);
+     ~TunnelControl();
+ 
+     TunnelControl(const TunnelControl&) = delete;
+@@ -55,18 +61,25 @@ private:
+ 
+     auto sampled(bool connecting) const -> Status;
+     static auto networkFingerprint() -> std::string;
++    static auto currentSsid() -> std::optional<std::string>;
++    auto bypassedNow() const -> bool;
+     void focusChanged(bool focused);
+-    void run(Work work);
++    auto run(Work work) -> bool;
++    void disconnectTunnel();
+ 
+     app::UiDispatcher& dispatcher;
+     Tunnel& tunnel;
++    NetworkSettings* settings = nullptr;
+     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+     std::atomic<bool> working{ false };
+     std::atomic<std::uint64_t> generation{ 0 };
+     std::unique_ptr<app::UiWindow::FocusWatch> focusWatch;
+     TunnelRecovery recovery;
++    WireGuardNetworkPolicy networkPolicy;
+     Clock::time_point nextNetworkSample{};
+     Clock::time_point nextEndpointSample{};
++    bool networkBypassed = false;
++    std::string observedSsid;
+     ::arisa::composition::Observable<Status> state;
+ };
+ 
+diff --git a/include/network/wireguard_network_policy.hpp b/include/network/wireguard_network_policy.hpp
+new file mode 100644
+index 0000000..62fe8d1
+--- /dev/null
++++ b/include/network/wireguard_network_policy.hpp
+@@ -0,0 +1,108 @@
++#ifndef AKIRA_WIREGUARD_NETWORK_POLICY_HPP
++#define AKIRA_WIREGUARD_NETWORK_POLICY_HPP
++
++#include <optional>
++#include <string>
++#include <utility>
++
++namespace akira::network {
++
++// Decides when an SSID bypass policy should connect or disconnect WireGuard.
++// SSIDs are compared as exact, case-sensitive byte strings. An empty bypass
++// setting disables automatic connections until the setting is changed again.
++class WireGuardNetworkPolicy {
++public:
++    struct Observation {
++        std::optional<std::string> ssid;
++        std::string bypassSsid;
++        bool networkReady = false;
++        bool configured = false;
++        bool tunnelActive = false;
++    };
++
++    enum class Action { None, Connect, Disconnect };
++
++    Action observe(const Observation& observed)
++    {
++        const bool first = !initialized;
++        initialized = true;
++        const bool known = observed.ssid.has_value();
++        const bool enabled = !observed.bypassSsid.empty();
++        const bool wasEnabled = !previousBypassSsid.empty();
++        const bool bypassed = known && enabled && *observed.ssid == observed.bypassSsid;
++        const bool ssidChanged = known && previousSsid && *observed.ssid != *previousSsid;
++        const bool settingChanged = !first && observed.bypassSsid != previousBypassSsid;
++        const bool leftBypass = known && previousBypassed && !bypassed;
++
++        Action action = Action::None;
++        if (bypassed)
++        {
++            automaticPending = false;
++            manuallySuppressed = false;
++            suppressedSsid.reset();
++            if (observed.tunnelActive)
++                action = Action::Disconnect;
++        }
++        else if (first)
++        {
++            automaticPending = enabled && observed.configured && !observed.tunnelActive;
++        }
++        else if (ssidChanged || leftBypass || (settingChanged && (enabled || wasEnabled)))
++        {
++            manuallySuppressed = false;
++            suppressedSsid.reset();
++            automaticPending = (enabled || wasEnabled) && observed.configured && !observed.tunnelActive;
++        }
++
++        if (manuallySuppressed)
++        {
++            if (known && !suppressedSsid)
++                suppressedSsid = *observed.ssid;
++            automaticPending = false;
++        }
++        if (observed.tunnelActive)
++            automaticPending = false;
++
++        if (action == Action::None && automaticPending && observed.networkReady && known && observed.configured
++            && !observed.tunnelActive)
++        {
++            action = Action::Connect;
++            automaticPending = false;
++        }
++
++        if (known)
++        {
++            previousSsid = *observed.ssid;
++            previousBypassed = bypassed;
++        }
++        previousBypassSsid = observed.bypassSsid;
++        return action;
++    }
++
++    void manualDisconnect()
++    {
++        automaticPending = false;
++        manuallySuppressed = true;
++        suppressedSsid = previousSsid;
++    }
++
++    void deferConnect()
++    {
++        if (!manuallySuppressed)
++            automaticPending = true;
++    }
++
++    bool automaticPending = false;
++
++private:
++    bool initialized = false;
++    bool previousBypassed = false;
++    bool manuallySuppressed = false;
++    std::optional<std::string> previousSsid;
++    std::optional<std::string> suppressedSsid;
++    std::string previousBypassSsid;
++};
++
++} // namespace akira::network
++
++#endif // AKIRA_WIREGUARD_NETWORK_POLICY_HPP
+diff --git a/include/settings/ui/settings_model.hpp b/include/settings/ui/settings_model.hpp
+index f086b78..93bd06b 100644
+--- a/include/settings/ui/settings_model.hpp
++++ b/include/settings/ui/settings_model.hpp
+@@ -42,7 +42,7 @@ namespace akira::settings::ui {
+ class SettingsModel {
+ public:
+     enum class Detail { None, Mapping, Pad, Logs, DiscoveryLog, Benchmark };
+-    enum class Entry { None, Subnet, Dns, UpdateServer };
++    enum class Entry { None, Subnet, Dns, UpdateServer, WireGuardBypassSsid };
+ 
+     struct Parts {
+         SettingsStore& store;
+diff --git a/resources/strings/en.toml b/resources/strings/en.toml
+index 3265c5d..5c4dc45 100644
+--- a/resources/strings/en.toml
++++ b/resources/strings/en.toml
+@@ -679,6 +679,12 @@
+ "akira/network/wg_disconnected" = "Disconnected"
+ "akira/network/wg_error" = "Error: {0}"
+ "akira/network/wg_no_config" = "No WireGuard config found"
++"akira/network/wg_bypassed" = "Bypassed on this Wi-Fi"
++"akira/network/wg_ssid_label" = "Current Wi-Fi"
++"akira/settings/wg_bypass_ssid" = "WireGuard bypass Wi-Fi (SSID)"
++"akira/settings/wg_bypass_ssid_empty" = "Not set"
++"akira/settings/wg_bypass_ssid_prompt" = "Enter the exact Wi-Fi SSID that must not use WireGuard. Other SSIDs connect automatically. Matching is case-sensitive. Leave empty to disable SSID-based automation."
++"akira/settings/wg_bypass_ssid_placeholder" = "Exact Wi-Fi name; empty disables"
+ "akira/network/wg_status" = "Status: "
+ "akira/network/wg_status_label" = "Status"
+ "akira/network/wg_tunnel_ip" = "Tunnel IP: "
+diff --git a/resources/strings/zh-Hans.toml b/resources/strings/zh-Hans.toml
+index 7db57bb..efc54bc 100644
+--- a/resources/strings/zh-Hans.toml
++++ b/resources/strings/zh-Hans.toml
+@@ -687,6 +687,12 @@
+ "akira/network/wg_disconnected" = "已断开"
+ "akira/network/wg_error" = "错误：{0}"
+ "akira/network/wg_no_config" = "未找到 WireGuard 配置文件"
++"akira/network/wg_bypassed" = "当前 Wi-Fi 已绕过"
++"akira/network/wg_ssid_label" = "当前 Wi-Fi"
++"akira/settings/wg_bypass_ssid" = "WireGuard 绕过 Wi-Fi（SSID）"
++"akira/settings/wg_bypass_ssid_empty" = "未设置"
++"akira/settings/wg_bypass_ssid_prompt" = "输入不使用 WireGuard 的 Wi-Fi 名称（SSID），其他 SSID 将自动连接。名称按字节精确匹配并区分大小写；留空则关闭按 SSID 自动连接。"
++"akira/settings/wg_bypass_ssid_placeholder" = "准确的 Wi-Fi 名称；留空关闭"
+ "akira/network/wg_status" = "状态："
+ "akira/network/wg_status_label" = "状态"
+ "akira/network/wg_tunnel_ip" = "隧道 IP："
+diff --git a/source/app/arisa/app.cpp b/source/app/arisa/app.cpp
+index bf875af..0a5484a 100644
+--- a/source/app/arisa/app.cpp
++++ b/source/app/arisa/app.cpp
+@@ -165,7 +165,7 @@ void App::buildScreens()
+         [this] { quitting = true; });
+     padBench.emplace(services, *rumble);
+     tunnel.emplace(services);
+-    tunnelControl.emplace(services.dispatcher, *tunnel, *window);
++    tunnelControl.emplace(services.dispatcher, *tunnel, *window, services.networkSettings);
+     capture.emplace(*stage);
+     settingsModel.emplace(settings::ui::SettingsModel::Parts{
+         .store = services.store,
+diff --git a/source/network/network_settings.cpp b/source/network/network_settings.cpp
+index 4a03975..8f07639 100644
+--- a/source/network/network_settings.cpp
++++ b/source/network/network_settings.cpp
+@@ -40,6 +40,8 @@ void NetworkSettings::read(const toml::table& config)
+     }
+     if (auto val = network["companion_port"].value<int64_t>())
+         companion = static_cast<int>(*val);
++    if (auto val = network["wireguard_bypass_ssid"].value<std::string>())
++        bypassSsid = *val;
+ 
+     if (auto val = config["stream"]["auto_reconnect"].value<bool>())
+         reconnect = *val;
+@@ -55,6 +57,7 @@ void NetworkSettings::write(toml::table& config) const
+     if (!subnets.empty()) network.insert("discovery_subnets", subnets);
+     if (!dnsServers.empty()) network.insert("custom_dns", CustomDns::formatServers(dnsServers));
+     network.insert("companion_port", companion);
++    if (!bypassSsid.empty()) network.insert("wireguard_bypass_ssid", bypassSsid);
+     config.insert("network", std::move(network));
+ 
+     if (!reconnect)
+diff --git a/source/network/ui/network_section.cpp b/source/network/ui/network_section.cpp
+index 092cf67..27cacc0 100644
+--- a/source/network/ui/network_section.cpp
++++ b/source/network/ui/network_section.cpp
+@@ -45,6 +45,10 @@ auto NetworkSection::body(composition::Context& context) const -> composition::E
+     shown.push_back(rows.link(rows.text("akira/settings/custom_dns"),
+         servers.empty() ? rows.text("akira/settings/custom_dns_system") : CustomDns::formatServers(servers), "",
+         [edit] { edit->ask(settings::ui::SettingsModel::Entry::Dns); }));
++    const std::string& bypassSsid = model->parts().network.wireGuardBypassSsid();
++    shown.push_back(rows.link(rows.text("akira/settings/wg_bypass_ssid"),
++        bypassSsid.empty() ? rows.text("akira/settings/wg_bypass_ssid_empty") : bypassSsid, "",
++        [edit] { edit->ask(settings::ui::SettingsModel::Entry::WireGuardBypassSsid); }));
+     return rows.section(rows.text("akira/settings/network"), std::move(shown));
+ }
+ 
+diff --git a/source/network/ui/tunnel_control.cpp b/source/network/ui/tunnel_control.cpp
+index 0a43909..3cfba23 100644
+--- a/source/network/ui/tunnel_control.cpp
++++ b/source/network/ui/tunnel_control.cpp
+@@ -1,8 +1,10 @@
+ #include "network/ui/tunnel_control.hpp"
+ 
++#include <algorithm>
+ #include <format>
+ 
+ #include "app/ui_dispatcher.hpp"
++#include "network/network_settings.hpp"
+ #include "network/tunnel.hpp"
+ 
+ #ifdef __SWITCH__
+@@ -26,6 +28,15 @@ TunnelControl::TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel, app:
+     focusWatch = window.watchFocus([this](bool focused) { focusChanged(focused); });
+ }
+ 
++TunnelControl::TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel, app::UiWindow& window, NetworkSettings& settings)
++    : dispatcher(dispatcher)
++    , tunnel(tunnel)
++    , settings(&settings)
++    , state(sampled(false))
++{
++    focusWatch = window.watchFocus([this](bool focused) { focusChanged(focused); });
++}
++
+ TunnelControl::~TunnelControl()
+ {
+     alive->store(false);
+@@ -39,8 +50,10 @@ auto TunnelControl::sampled(bool connecting) const -> Status
+         .configured = tunnel.configured(),
+         .connecting = connecting,
+         .connected = up,
++        .bypassed = networkBypassed,
+         .address = up ? tunnel.address() : std::string(),
+         .error = up ? std::string() : tunnel.lastError(),
++        .ssid = observedSsid,
+     };
+ }
+ 
+@@ -60,6 +73,28 @@ auto TunnelControl::networkFingerprint() -> std::string
+ #endif
+ }
+ 
++auto TunnelControl::currentSsid() -> std::optional<std::string>
++{
++#ifdef __SWITCH__
++    NifmNetworkProfileData profile = {};
++    if (R_FAILED(nifmGetCurrentNetworkProfile(&profile)))
++        return std::nullopt;
++    const auto& wireless = profile.wireless_setting_data;
++    const auto length = std::min<std::size_t>(wireless.ssid_len, sizeof(wireless.ssid));
++    return std::string(reinterpret_cast<const char*>(wireless.ssid), length);
++#else
++    return std::nullopt;
++#endif
++}
++
++auto TunnelControl::bypassedNow() const -> bool
++{
++    if (!settings || settings->wireGuardBypassSsid().empty())
++        return false;
++    const auto ssid = currentSsid();
++    return ssid && *ssid == settings->wireGuardBypassSsid();
++}
++
+ void TunnelControl::refresh()
+ {
+     state.set(sampled(state.get().connecting));
+@@ -67,8 +102,14 @@ void TunnelControl::refresh()
+ 
+ void TunnelControl::focusChanged(bool focused)
+ {
++    if (bypassedNow())
++    {
++        recovery.observeFocus(focused, false);
++        return;
++    }
+     const Status status = state.get();
+-    if (recovery.observeFocus(focused, status.connected || status.connecting) == TunnelRecovery::Action::Reconnect)
++    const bool wanted = status.connected || status.connecting || (settings && networkPolicy.automaticPending);
++    if (recovery.observeFocus(focused, wanted) == TunnelRecovery::Action::Reconnect)
+         run(Work::Reconnect);
+ }
+ 
+@@ -78,24 +119,65 @@ void TunnelControl::tick()
+     if (now >= nextNetworkSample)
+     {
+         nextNetworkSample = now + networkInterval;
++        const std::string fingerprint = networkFingerprint();
+         refresh();
+         const Status status = state.get();
+-        const bool wanted = status.connected || status.connecting;
+-        if (recovery.observeNetwork(networkFingerprint(), wanted) == TunnelRecovery::Action::Reconnect)
+-            run(Work::Reconnect);
++        bool policyConnect = false;
++        bool policyDisconnect = false;
++        if (settings)
++        {
++            WireGuardNetworkPolicy::Observation observed{
++                .ssid = currentSsid(),
++                .bypassSsid = settings->wireGuardBypassSsid(),
++                .networkReady = !fingerprint.empty(),
++                .configured = status.configured,
++                .tunnelActive = status.connected || status.connecting,
++            };
++            networkBypassed = observed.ssid && !observed.bypassSsid.empty() && *observed.ssid == observed.bypassSsid;
++            observedSsid = observed.ssid.value_or("");
++            const auto action = networkPolicy.observe(observed);
++            policyConnect = action == WireGuardNetworkPolicy::Action::Connect;
++            policyDisconnect = action == WireGuardNetworkPolicy::Action::Disconnect;
++        }
++
++        if (policyDisconnect)
++        {
++            disconnectTunnel();
++            recovery.observeNetwork(fingerprint, false);
++        }
++        else
++        {
++            const bool wanted = status.connected || status.connecting || policyConnect || networkPolicy.automaticPending;
++            const bool reconnect = recovery.observeNetwork(fingerprint, wanted) == TunnelRecovery::Action::Reconnect;
++            if (policyConnect)
++            {
++                if (!run(Work::Connect))
++                    networkPolicy.deferConnect();
++            }
++            else if (reconnect)
++            {
++                run(Work::Reconnect);
++            }
++            else
++            {
++                state.set(sampled(status.connecting));
++            }
++        }
+     }
+ 
+-    if (now >= nextEndpointSample && state.get().connected && !working.load())
++    if (now >= nextEndpointSample && state.get().connected && !networkBypassed && !working.load())
+     {
+         nextEndpointSample = now + endpointInterval;
+         run(Work::CheckEndpoint);
+     }
+ }
+ 
+-void TunnelControl::run(Work work)
++auto TunnelControl::run(Work work) -> bool
+ {
++    if (work != Work::CheckEndpoint && bypassedNow())
++        return false;
+     if (working.exchange(true))
+-        return;
++        return false;
+     const std::uint64_t ticket = generation.fetch_add(1) + 1;
+     state.set(sampled(work != Work::CheckEndpoint));
+     dispatcher.runOnWorker([this, &ui = dispatcher, &link = tunnel, guard = alive, work, ticket] {
+@@ -123,22 +205,39 @@ void TunnelControl::run(Work work)
+                 state.set(sampled(false));
+                 return;
+             }
++            if (attempted && bypassedNow())
++            {
++                networkBypassed = true;
++                observedSsid = currentSsid().value_or("");
++                link.disconnect();
++                link.restartSearch();
++                state.set(sampled(false));
++                return;
++            }
+             if (up && attempted)
+                 link.restartSearch();
+             nextEndpointSample = Clock::now() + endpointInterval;
+             state.set(sampled(false));
+         });
+     });
++    return true;
+ }
+ 
+ void TunnelControl::connect()
+ {
++    if (bypassedNow())
++    {
++        networkBypassed = true;
++        observedSsid = currentSsid().value_or("");
++        state.set(sampled(false));
++        return;
++    }
+     if (state.get().connecting)
+         return;
+     run(Work::Connect);
+ }
+ 
+-void TunnelControl::disconnect()
++void TunnelControl::disconnectTunnel()
+ {
+     generation.fetch_add(1);
+     tunnel.disconnect();
+@@ -147,4 +246,10 @@ void TunnelControl::disconnect()
+     state.set(sampled(false));
+ }
+ 
++void TunnelControl::disconnect()
++{
++    networkPolicy.manualDisconnect();
++    disconnectTunnel();
++}
++
+ }
+diff --git a/source/network/ui/tunnel_section.cpp b/source/network/ui/tunnel_section.cpp
+index 95699f7..4804060 100644
+--- a/source/network/ui/tunnel_section.cpp
++++ b/source/network/ui/tunnel_section.cpp
+@@ -32,6 +32,8 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
+ {
+     const TunnelControl::Status& status = context.read(control->view());
+     std::vector<composition::Element> rows;
++    if (!status.ssid.empty())
++        rows.push_back(components::LabeledContent(strings->text("akira/network/wg_ssid_label"), status.ssid));
+     if (!status.configured)
+     {
+         rows.push_back(components::Text(strings->text("akira/network/wg_no_config")).foreground_style(theme::ColourRole::orange));
+@@ -43,7 +45,12 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
+     {
+         std::string shown = strings->text("akira/network/wg_disconnected");
+         theme::ColourValue tone = theme::ColourRole::red;
+-        if (status.connecting)
++        if (status.bypassed)
++        {
++            shown = strings->text("akira/network/wg_bypassed");
++            tone = theme::ColourRole::orange;
++        }
++        else if (status.connecting)
+         {
+             shown = strings->text("akira/network/wg_connecting");
+             tone = theme::ColourRole::orange;
+@@ -58,11 +65,15 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
+                            .id(composition::ElementKey{ idPrefix + ".status" }));
+         if (status.connected)
+             rows.push_back(components::LabeledContent(strings->text("akira/network/wg_tunnel_ip_label"), status.address));
+-        if (!status.connected && !status.error.empty())
++        if (!status.bypassed && !status.connected && !status.error.empty())
+             rows.push_back(components::Text(strings->format("akira/network/wg_error", status.error))
+                                .font(theme::Font::footnote)
+                                .foreground_style(theme::ColourRole::red));
+-        if (status.connecting)
++        if (status.bypassed)
++        {
++            // The configured SSID deliberately has no manual tunnel controls.
++        }
++        else if (status.connecting)
+             rows.push_back(controls::ProgressView());
+         else if (status.connected)
+             rows.push_back(components::Button(strings->text("akira/network/wg_disconnect"),
+diff --git a/source/settings/ui/entry_sheet.cpp b/source/settings/ui/entry_sheet.cpp
+index 826b0b1..5cef6fb 100644
+--- a/source/settings/ui/entry_sheet.cpp
++++ b/source/settings/ui/entry_sheet.cpp
+@@ -35,6 +35,7 @@ auto EntrySheet::titleKey(SettingsModel::Entry entry) -> std::string
+     {
+         case SettingsModel::Entry::Dns: return "akira/settings/custom_dns_prompt";
+         case SettingsModel::Entry::UpdateServer: return "akira/settings/simulate_update";
++        case SettingsModel::Entry::WireGuardBypassSsid: return "akira/settings/wg_bypass_ssid_prompt";
+         case SettingsModel::Entry::Subnet:
+         case SettingsModel::Entry::None: break;
+     }
+@@ -47,6 +48,7 @@ auto EntrySheet::placeholderKey(SettingsModel::Entry entry) -> std::string
+     {
+         case SettingsModel::Entry::Dns: return "akira/settings/custom_dns_placeholder";
+         case SettingsModel::Entry::UpdateServer: return "akira/settings/dev_update_server_hint";
++        case SettingsModel::Entry::WireGuardBypassSsid: return "akira/settings/wg_bypass_ssid_placeholder";
+         case SettingsModel::Entry::Subnet:
+         case SettingsModel::Entry::None: break;
+     }
+@@ -63,12 +65,14 @@ auto EntrySheet::body(composition::Context& context) const -> composition::Eleme
+     const auto entered = context.state(text, model->initial(entry));
+     const std::string title = strings->text(titleKey(entry));
+     controls::TextFieldOptions options{ .prompt = strings->text(placeholderKey(entry)) };
++    const auto keyboard = entry == SettingsModel::Entry::UpdateServer ? provider::KeyboardType::url
++        : entry == SettingsModel::Entry::WireGuardBypassSsid          ? provider::KeyboardType::automatic
++                                                                      : provider::KeyboardType::numbers_and_punctuation;
+     return components::VStack(
+         components::VStackOptions{ .alignment = components::HorizontalAlignment::leading, .spacing = theme::space::lg },
+         components::Text(title).font(theme::Font::headline),
+         controls::TextField(title, entered, options)
+-            .keyboard_type(entry == SettingsModel::Entry::UpdateServer ? provider::KeyboardType::url
+-                                                                        : provider::KeyboardType::numbers_and_punctuation)
++            .keyboard_type(keyboard)
+             .id(composition::ElementKey{ "settings-entry.input" }),
+         components::HStack(components::HStackOptions{ .spacing = theme::space::md }, components::Spacer(),
+             components::Button(strings->text("akira/common/cancel"), components::ButtonRole::cancel,
+diff --git a/source/settings/ui/settings_model.cpp b/source/settings/ui/settings_model.cpp
+index f3d6902..cc510a1 100644
+--- a/source/settings/ui/settings_model.cpp
++++ b/source/settings/ui/settings_model.cpp
+@@ -198,6 +198,7 @@ auto SettingsModel::initial(Entry entry) const -> std::string
+     {
+         case Entry::Dns: return network::CustomDns::formatServers(held.network.customDnsServers());
+         case Entry::UpdateServer: return held.developer.updateServer();
++        case Entry::WireGuardBypassSsid: return held.network.wireGuardBypassSsid();
+         case Entry::Subnet:
+         case Entry::None: break;
+     }
+@@ -213,6 +214,10 @@ void SettingsModel::submit(const std::string& text)
+         case Entry::Subnet: accepted = addSubnet(text); break;
+         case Entry::Dns: accepted = setDns(text); break;
+         case Entry::UpdateServer: simulateUpdate(text); break;
++        case Entry::WireGuardBypassSsid:
++            held.network.setWireGuardBypassSsid(text);
++            commit();
++            break;
+         case Entry::None: break;
+     }
+     state.update([entry, accepted](Status& status) {
+diff --git a/tests/test_wireguard_network_policy.cpp b/tests/test_wireguard_network_policy.cpp
+new file mode 100644
+index 0000000..0a048ac
+--- /dev/null
++++ b/tests/test_wireguard_network_policy.cpp
+@@ -0,0 +1,123 @@
++#include "test_util.hpp"
++
++#include "network/wireguard_network_policy.hpp"
++
++#include <optional>
++#include <string>
++#include <utility>
++
++using akira::network::WireGuardNetworkPolicy;
++using Policy = WireGuardNetworkPolicy;
++using Observation = WireGuardNetworkPolicy::Observation;
++
++static Observation observation(std::optional<std::string> ssid, std::string bypass = "Bypass", bool ready = true,
++    bool active = false)
++{
++    return Observation{
++        .ssid = std::move(ssid),
++        .bypassSsid = std::move(bypass),
++        .networkReady = ready,
++        .configured = true,
++        .tunnelActive = active,
++    };
++}
++
++TEST(wireguard_policy_preserves_manual_mode_when_no_bypass_is_configured)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi", "")) == Policy::Action::None);
++    CHECK(policy.observe(observation("Other", "")) == Policy::Action::None);
++}
++
++TEST(wireguard_policy_connects_on_startup_on_an_allowed_ssid)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::Connect);
++    CHECK(policy.observe(observation("WiFi", "Bypass", true, true)) == Policy::Action::None);
++}
++
++TEST(wireguard_policy_waits_for_network_readiness_and_checks_the_ssid)
++{
++    Policy policy;
++    CHECK(policy.observe(observation(std::nullopt, "Bypass", false)) == Policy::Action::None);
++    CHECK(policy.automaticPending);
++    CHECK(policy.observe(observation("Bypass", "Bypass", true)) == Policy::Action::None);
++    CHECK(policy.observe(observation("WiFi", "Bypass", true)) == Policy::Action::Connect);
++}
++
++TEST(wireguard_policy_disconnects_and_stays_disconnected_on_the_bypass_ssid)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("Bypass", "Bypass", true, true)) == Policy::Action::Disconnect);
++    CHECK(policy.observe(observation("Bypass")) == Policy::Action::None);
++    CHECK(policy.observe(observation("Bypass")) == Policy::Action::None);
++}
++
++TEST(wireguard_policy_connects_after_leaving_the_bypass_ssid)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("Bypass")) == Policy::Action::None);
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::Connect);
++}
++
++TEST(wireguard_policy_connects_after_switching_between_allowed_ssids)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi-A")) == Policy::Action::Connect);
++    CHECK(policy.observe(observation("WiFi-B")) == Policy::Action::Connect);
++}
++
++TEST(wireguard_policy_manual_disconnect_is_sticky_until_the_ssid_changes)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi-A")) == Policy::Action::Connect);
++    policy.manualDisconnect();
++    CHECK(policy.observe(observation("WiFi-A")) == Policy::Action::None);
++    CHECK(policy.observe(observation("WiFi-A")) == Policy::Action::None);
++    CHECK(policy.observe(observation("WiFi-B")) == Policy::Action::Connect);
++}
++
++TEST(wireguard_policy_does_not_retry_a_failed_connection_on_the_same_ssid)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::Connect);
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::None);
++}
++
++TEST(wireguard_policy_changing_the_setting_restores_an_allowed_connection)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::Connect);
++    policy.manualDisconnect();
++    CHECK(policy.observe(observation("WiFi", "OtherBypass")) == Policy::Action::Connect);
++    policy.manualDisconnect();
++    CHECK(policy.observe(observation("WiFi", "")) == Policy::Action::Connect);
++    CHECK(policy.observe(observation("WiFi", "")) == Policy::Action::None);
++}
++
++TEST(wireguard_policy_manual_disconnect_during_network_loss_is_not_overridden)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("WiFi-A")) == Policy::Action::Connect);
++    CHECK(policy.observe(observation(std::nullopt, "Bypass", false)) == Policy::Action::None);
++    policy.manualDisconnect();
++    CHECK(policy.observe(observation("WiFi-A")) == Policy::Action::None);
++    CHECK(policy.observe(observation("WiFi-B")) == Policy::Action::Connect);
++}
++
++TEST(wireguard_policy_defers_a_connect_while_another_worker_is_active)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("Bypass")) == Policy::Action::None);
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::Connect);
++    policy.deferConnect();
++    CHECK(policy.automaticPending);
++    CHECK(policy.observe(observation("WiFi")) == Policy::Action::Connect);
++}
++
++TEST(wireguard_policy_matches_ssids_exactly_and_case_sensitively)
++{
++    Policy policy;
++    CHECK(policy.observe(observation("Home", "home", true, true)) == Policy::Action::None);
++    CHECK(policy.observe(observation("home", "home", true, true)) == Policy::Action::Disconnect);
++}
