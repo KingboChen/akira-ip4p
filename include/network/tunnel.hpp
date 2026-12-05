@@ -14,6 +14,7 @@ public:
     virtual auto lastError() const -> std::string = 0;
     virtual auto connect() -> bool = 0;
     virtual void disconnect() = 0;
+    virtual auto endpointChanged() -> bool { return false; }
     virtual void restartSearch() = 0;
 };
 

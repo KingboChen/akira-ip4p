@@ -165,7 +165,7 @@ void App::buildScreens()
         [this] { quitting = true; });
     padBench.emplace(services, *rumble);
     tunnel.emplace(services);
-    tunnelControl.emplace(services.dispatcher, *tunnel);
+    tunnelControl.emplace(services.dispatcher, *tunnel, *window);
     capture.emplace(*stage);
     settingsModel.emplace(settings::ui::SettingsModel::Parts{
         .store = services.store,
@@ -397,6 +397,8 @@ bool App::frame()
         screenshots->tick();
     if (driver)
         driver->tick();
+    if (tunnelControl)
+        tunnelControl->tick();
     const auto now = std::chrono::steady_clock::now();
     if (trophyModel)
         trophyModel->tick(now);

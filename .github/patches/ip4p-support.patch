@@ -1,0 +1,691 @@
+diff --git a/Makefile b/Makefile
+index 8ee5f5d..1df1cc5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -206,6 +206,7 @@ TEST_SRC     := $(wildcard $(CURDIR)/tests/*.cpp) \
+                 $(CURDIR)/source/app/strings.cpp \
+                 $(CURDIR)/source/cloud/models.cpp \
+                 $(CURDIR)/source/cloud/library_listing.cpp \
++                $(CURDIR)/source/network/wireguard_endpoint.cpp \
+                 $(CURDIR)/source/cloud/game_actions.cpp \
+                 $(CURDIR)/source/cloud/launch_checks.cpp \
+                 $(CURDIR)/source/cloud/library_status.cpp \
+diff --git a/include/network/wireguard_endpoint.hpp b/include/network/wireguard_endpoint.hpp
+new file mode 100644
+index 0000000..79a7d31
+--- /dev/null
++++ b/include/network/wireguard_endpoint.hpp
+@@ -0,0 +1,38 @@
++#ifndef AKIRA_WIREGUARD_ENDPOINT_HPP
++#define AKIRA_WIREGUARD_ENDPOINT_HPP
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace akira::net {
++
++struct WireGuardEndpoint {
++    std::string host;
++    std::uint16_t port = 51820;
++    bool fromIp4p = false;
++};
++
++using DnsAaaaAddress = std::array<std::uint8_t, 16>;
++
++// Build and parse DNS AAAA messages. The transport uses IPv4 UDP, so these
++// queries also work on networks where the client has no IPv6 address.
++std::optional<std::vector<std::uint8_t>> buildDnsAaaaQuery(std::string_view hostname, std::uint16_t queryId);
++std::optional<std::vector<DnsAaaaAddress>> parseDnsAaaaResponse(
++    std::span<const std::uint8_t> response, std::uint16_t queryId);
++
++// Decode the NATMap IP4P form: 2001::{port}:{ipv4-hi16}:{ipv4-lo16}.
++std::optional<WireGuardEndpoint> parseIp4pEndpoint(std::string_view value);
++
++// Parse a regular WireGuard endpoint or resolve an IP4P AAAA record when no
++// explicit port is present. Regular endpoints retain the historical default
++// port of 51820.
++std::optional<WireGuardEndpoint> parseWireGuardEndpoint(std::string_view value);
++
++} // namespace akira::net
++
++#endif // AKIRA_WIREGUARD_ENDPOINT_HPP
+diff --git a/include/network/wireguard_manager.hpp b/include/network/wireguard_manager.hpp
+index 555d02e..6b57fa9 100644
+--- a/include/network/wireguard_manager.hpp
++++ b/include/network/wireguard_manager.hpp
+@@ -61,6 +61,7 @@ private:
+     WgTunnel* tunnel = nullptr;
+     WgConfig config = {};
+     bool configLoaded = false;
++    bool configHasIp4p = false;
+     bool connecting = false;
+     std::atomic<bool> connected{false};
+     std::string lastError;
+diff --git a/source/network/wireguard_endpoint.cpp b/source/network/wireguard_endpoint.cpp
+new file mode 100644
+index 0000000..8dd7d9e
+--- /dev/null
++++ b/source/network/wireguard_endpoint.cpp
+@@ -0,0 +1,361 @@
++#include "network/wireguard_endpoint.hpp"
++
++#include <algorithm>
++#include <arpa/inet.h>
++#include <array>
++#include <atomic>
++#include <charconv>
++#include <cstring>
++#include <memory>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++
++#ifdef __SWITCH__
++#include <switch.h>
++#endif
++
++namespace akira::net {
++namespace {
++
++constexpr std::uint16_t dnsClassIn = 1;
++constexpr std::uint16_t dnsTypeAaaa = 28;
++constexpr std::size_t dnsHeaderSize = 12;
++
++std::string_view trimmed(std::string_view value)
++{
++    constexpr std::string_view whitespace = " \t\r\n";
++    const auto first = value.find_first_not_of(whitespace);
++    if (first == std::string_view::npos)
++        return {};
++    const auto last = value.find_last_not_of(whitespace);
++    return value.substr(first, last - first + 1);
++}
++
++std::uint16_t readU16(std::span<const std::uint8_t> data, std::size_t offset)
++{
++    return static_cast<std::uint16_t>(
++        (static_cast<std::uint16_t>(data[offset]) << 8) | data[offset + 1]);
++}
++
++void appendU16(std::vector<std::uint8_t>& data, std::uint16_t value)
++{
++    data.push_back(static_cast<std::uint8_t>(value >> 8));
++    data.push_back(static_cast<std::uint8_t>(value & 0xff));
++}
++
++// Return the first byte after a DNS name. Compression pointers are followed to
++// validate their targets, but the returned offset always stays in the original
++// name's enclosing record.
++std::optional<std::size_t> skipDnsName(std::span<const std::uint8_t> data, std::size_t offset)
++{
++    std::size_t cursor = offset;
++    std::optional<std::size_t> encodedEnd;
++    unsigned int jumps = 0;
++
++    while (true)
++    {
++        if (cursor >= data.size())
++            return std::nullopt;
++        const auto length = data[cursor];
++        if ((length & 0xc0) == 0xc0)
++        {
++            if (cursor + 1 >= data.size() || ++jumps > 128)
++                return std::nullopt;
++            const auto pointer = static_cast<std::size_t>(
++                ((length & 0x3f) << 8) | data[cursor + 1]);
++            if (pointer >= data.size())
++                return std::nullopt;
++            if (!encodedEnd)
++                encodedEnd = cursor + 2;
++            cursor = pointer;
++            continue;
++        }
++        if ((length & 0xc0) != 0)
++            return std::nullopt;
++
++        ++cursor;
++        if (length == 0)
++            return encodedEnd.value_or(cursor);
++        if (length > 63 || cursor + length > data.size())
++            return std::nullopt;
++        cursor += length;
++    }
++}
++
++std::optional<std::uint16_t> parsePort(std::string_view value)
++{
++    unsigned int port = 0;
++    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), port);
++    if (value.empty() || error != std::errc{} || end != value.data() + value.size() || port == 0 || port > 65535)
++        return std::nullopt;
++    return static_cast<std::uint16_t>(port);
++}
++
++std::optional<WireGuardEndpoint> decodeIp4p(const in6_addr& address)
++{
++    // The fixed 2001::/80 prefix leaves 16 bits for the port and 32 for IPv4.
++    static constexpr std::array<unsigned char, 10> prefix{0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0};
++    if (!std::equal(prefix.begin(), prefix.end(), address.s6_addr))
++        return std::nullopt;
++
++    const auto port = static_cast<std::uint16_t>(
++        (static_cast<std::uint16_t>(address.s6_addr[10]) << 8) | address.s6_addr[11]);
++    if (port == 0)
++        return std::nullopt;
++
++    char host[INET_ADDRSTRLEN] = {};
++    if (!inet_ntop(AF_INET, address.s6_addr + 12, host, sizeof(host)))
++        return std::nullopt;
++    return WireGuardEndpoint{host, port, true};
++}
++
++std::optional<WireGuardEndpoint> decodeIp4pAnswers(const std::vector<DnsAaaaAddress>& answers)
++{
++    for (const auto& answer : answers)
++    {
++        in6_addr address = {};
++        static_assert(sizeof(address.s6_addr) == sizeof(answer));
++        std::memcpy(address.s6_addr, answer.data(), sizeof(answer));
++        if (auto decoded = decodeIp4p(address))
++            return decoded;
++    }
++    return std::nullopt;
++}
++
++#ifndef __SWITCH__
++std::optional<WireGuardEndpoint> resolveIp4p(const std::string& hostname)
++{
++    addrinfo hints = {};
++    hints.ai_family = AF_INET6;
++    hints.ai_socktype = SOCK_DGRAM;
++    hints.ai_protocol = IPPROTO_UDP;
++
++    addrinfo* raw = nullptr;
++    if (getaddrinfo(hostname.c_str(), nullptr, &hints, &raw) != 0)
++        return std::nullopt;
++    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, &freeaddrinfo);
++
++    std::vector<DnsAaaaAddress> answers;
++    for (const addrinfo* entry = raw; entry; entry = entry->ai_next)
++    {
++        if (entry->ai_family != AF_INET6 || entry->ai_addrlen < sizeof(sockaddr_in6))
++            continue;
++        const auto* address = reinterpret_cast<const sockaddr_in6*>(entry->ai_addr);
++        DnsAaaaAddress answer = {};
++        static_assert(sizeof(address->sin6_addr.s6_addr) == sizeof(answer));
++        std::memcpy(answer.data(), address->sin6_addr.s6_addr, sizeof(answer));
++        answers.push_back(answer);
++    }
++    return decodeIp4pAnswers(answers);
++}
++#else
++std::optional<std::vector<DnsAaaaAddress>> queryDnsServer(
++    const std::vector<std::uint8_t>& query, const in_addr& dnsServer, std::uint16_t queryId)
++{
++    const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++    if (fd < 0)
++        return std::nullopt;
++
++    sockaddr_in address = {};
++    address.sin_family = AF_INET;
++    address.sin_port = htons(53);
++    address.sin_addr = dnsServer;
++    timeval timeout = {};
++    timeout.tv_sec = 3;
++
++    bool ok = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0;
++    ok = ok && connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0;
++    ok = ok && send(fd, query.data(), query.size(), 0) == static_cast<ssize_t>(query.size());
++
++    std::array<std::uint8_t, 4096> buffer = {};
++    const auto received = ok ? recv(fd, buffer.data(), buffer.size(), 0) : -1;
++    close(fd);
++    if (received <= 0)
++        return std::nullopt;
++    return parseDnsAaaaResponse(
++        std::span<const std::uint8_t>(buffer.data(), static_cast<std::size_t>(received)), queryId);
++}
++
++std::optional<WireGuardEndpoint> resolveIp4p(const std::string& hostname)
++{
++    u32 currentAddress = 0;
++    u32 subnetMask = 0;
++    u32 gateway = 0;
++    u32 primaryDns = 0;
++    u32 secondaryDns = 0;
++    if (R_FAILED(nifmGetCurrentIpConfigInfo(
++            &currentAddress, &subnetMask, &gateway, &primaryDns, &secondaryDns)))
++        return std::nullopt;
++
++    static std::atomic<std::uint16_t> nextQueryId{0x4b1a};
++    const auto queryId = nextQueryId.fetch_add(0x9e37, std::memory_order_relaxed);
++    const auto query = buildDnsAaaaQuery(hostname, queryId);
++    if (!query)
++        return std::nullopt;
++
++    std::array<in_addr, 2> servers = {};
++    servers[0].s_addr = primaryDns;
++    servers[1].s_addr = secondaryDns;
++    for (const auto& server : servers)
++    {
++        if (server.s_addr == 0)
++            continue;
++        const auto answers = queryDnsServer(*query, server, queryId);
++        if (answers && !answers->empty())
++        {
++            if (auto decoded = decodeIp4pAnswers(*answers))
++                return decoded;
++        }
++    }
++    return std::nullopt;
++}
++#endif
++
++} // namespace
++
++std::optional<std::vector<std::uint8_t>> buildDnsAaaaQuery(std::string_view hostname, std::uint16_t queryId)
++{
++    auto name = trimmed(hostname);
++    if (name.size() > 1 && name.back() == '.')
++        name.remove_suffix(1);
++    if (name.empty() || name.size() > 253)
++        return std::nullopt;
++
++    std::vector<std::uint8_t> query(dnsHeaderSize, 0);
++    query[0] = static_cast<std::uint8_t>(queryId >> 8);
++    query[1] = static_cast<std::uint8_t>(queryId & 0xff);
++    query[2] = 0x01; // Recursion desired.
++    query[5] = 1;    // One question.
++
++    std::size_t labelStart = 0;
++    while (labelStart < name.size())
++    {
++        const auto dot = name.find('.', labelStart);
++        const auto labelEnd = dot == std::string_view::npos ? name.size() : dot;
++        const auto length = labelEnd - labelStart;
++        if (length == 0 || length > 63)
++            return std::nullopt;
++        for (std::size_t i = labelStart; i < labelEnd; ++i)
++        {
++            const auto c = static_cast<unsigned char>(name[i]);
++            if (c < 0x21 || c > 0x7e)
++                return std::nullopt;
++        }
++        query.push_back(static_cast<std::uint8_t>(length));
++        query.insert(query.end(), name.begin() + static_cast<std::ptrdiff_t>(labelStart),
++            name.begin() + static_cast<std::ptrdiff_t>(labelEnd));
++        labelStart = dot == std::string_view::npos ? name.size() : dot + 1;
++    }
++    query.push_back(0);
++    appendU16(query, dnsTypeAaaa);
++    appendU16(query, dnsClassIn);
++    return query;
++}
++
++std::optional<std::vector<DnsAaaaAddress>> parseDnsAaaaResponse(
++    std::span<const std::uint8_t> response, std::uint16_t queryId)
++{
++    if (response.size() < dnsHeaderSize || readU16(response, 0) != queryId)
++        return std::nullopt;
++    const auto flags = readU16(response, 2);
++    if ((flags & 0x8000) == 0 || (flags & 0x000f) != 0)
++        return std::nullopt;
++
++    const auto questions = readU16(response, 4);
++    const auto answers = readU16(response, 6);
++    std::size_t offset = dnsHeaderSize;
++    for (std::uint16_t i = 0; i < questions; ++i)
++    {
++        const auto end = skipDnsName(response, offset);
++        if (!end || *end + 4 > response.size())
++            return std::nullopt;
++        offset = *end + 4;
++    }
++
++    std::vector<DnsAaaaAddress> result;
++    for (std::uint16_t i = 0; i < answers; ++i)
++    {
++        const auto nameEnd = skipDnsName(response, offset);
++        if (!nameEnd || *nameEnd + 10 > response.size())
++            return std::nullopt;
++        const auto type = readU16(response, *nameEnd);
++        const auto recordClass = readU16(response, *nameEnd + 2);
++        const auto dataLength = readU16(response, *nameEnd + 8);
++        const auto dataOffset = *nameEnd + 10;
++        if (dataOffset + dataLength > response.size())
++            return std::nullopt;
++        if (type == dnsTypeAaaa && recordClass == dnsClassIn && dataLength == 16)
++        {
++            DnsAaaaAddress address = {};
++            std::copy_n(response.begin() + static_cast<std::ptrdiff_t>(dataOffset), 16, address.begin());
++            result.push_back(address);
++        }
++        offset = dataOffset + dataLength;
++    }
++    return result;
++}
++
++std::optional<WireGuardEndpoint> parseIp4pEndpoint(std::string_view value)
++{
++    std::string text(trimmed(value));
++    if (text.size() >= 2 && text.front() == '[' && text.back() == ']')
++        text = text.substr(1, text.size() - 2);
++
++    in6_addr address = {};
++    if (inet_pton(AF_INET6, text.c_str(), &address) != 1)
++        return std::nullopt;
++    return decodeIp4p(address);
++}
++
++std::optional<WireGuardEndpoint> parseWireGuardEndpoint(std::string_view value)
++{
++    const std::string_view endpoint = trimmed(value);
++    if (endpoint.empty())
++        return std::nullopt;
++
++    if (endpoint.front() == '[')
++    {
++        const auto close = endpoint.find(']');
++        if (close == std::string_view::npos || close == 1)
++            return std::nullopt;
++        const std::string host(endpoint.substr(1, close - 1));
++        const std::string_view suffix = trimmed(endpoint.substr(close + 1));
++        if (suffix.empty())
++        {
++            if (auto ip4p = parseIp4pEndpoint(host))
++                return ip4p;
++            return WireGuardEndpoint{host, 51820, false};
++        }
++        if (suffix.front() != ':')
++            return std::nullopt;
++        const auto port = parsePort(trimmed(suffix.substr(1)));
++        if (!port)
++            return std::nullopt;
++        return WireGuardEndpoint{host, *port, false};
++    }
++
++    if (auto ip4p = parseIp4pEndpoint(endpoint))
++        return ip4p;
++
++    const auto colons = static_cast<std::size_t>(std::count(endpoint.begin(), endpoint.end(), ':'));
++    if (colons > 1)
++        return std::nullopt; // Non-IP4P IPv6 literals must use [address]:port.
++    if (colons == 1)
++    {
++        const auto separator = endpoint.rfind(':');
++        const std::string host(endpoint.substr(0, separator));
++        const auto port = parsePort(trimmed(endpoint.substr(separator + 1)));
++        if (host.empty() || !port)
++            return std::nullopt;
++        return WireGuardEndpoint{host, *port, false};
++    }
++
++    const std::string host(endpoint);
++    if (auto ip4p = resolveIp4p(host))
++        return ip4p;
++    return WireGuardEndpoint{host, 51820, false};
++}
++
++} // namespace akira::net
+diff --git a/source/network/wireguard_manager.cpp b/source/network/wireguard_manager.cpp
+index d793d60..6127344 100644
+--- a/source/network/wireguard_manager.cpp
++++ b/source/network/wireguard_manager.cpp
+@@ -2,6 +2,7 @@
+ #include "settings/developer_settings.hpp"
+ #include "play/chiaki_core.hpp"
+ #include "network/tunnel_stack.hpp"
++#include "network/wireguard_endpoint.hpp"
+ #include <algorithm>
+ #include <array>
+ #include <format>
+@@ -65,7 +66,6 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+     std::string line;
+     std::string section;
+     std::string privateKey, publicKey, endpoint, address, presharedKey;
+-    uint16_t port = 51820;
+     uint16_t keepalive = 25;
+     uint16_t mtu = WG_DEFAULT_MTU;
+     std::vector<RoutingNetworkProvider::Prefix> allowed;
+@@ -120,18 +120,8 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+             publicKey = parseValue(line);
+             log::info("WG: found PublicKey");
+         } else if (line.find("Endpoint") != std::string::npos) {
+-            std::string ep = parseValue(line);
+-            log::info("WG: found Endpoint: {}", ep);
+-            size_t colonPos = ep.rfind(':');
+-            if (colonPos != std::string::npos) {
+-                endpoint = ep.substr(0, colonPos);
+-                std::string portStr = ep.substr(colonPos + 1);
+-                log::info("WG: parsing port: {}", portStr);
+-                port = static_cast<uint16_t>(std::stoi(portStr));
+-            } else {
+-                endpoint = ep;
+-            }
+-            log::info("WG: endpoint={} port={}", endpoint, port);
++            endpoint = parseValue(line);
++            log::info("WG: found Endpoint: {}", endpoint);
+         } else if (line.find("Address") != std::string::npos) {
+             address = parseValue(line);
+             log::info("WG: found Address: {}", address);
+@@ -174,6 +164,15 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+         return false;
+     }
+ 
++    auto parsedEndpoint = akira::net::parseWireGuardEndpoint(endpoint);
++    if (!parsedEndpoint) {
++        lastError = "Invalid Endpoint format";
++        log::error("WG: {}", lastError);
++        return false;
++    }
++    if (parsedEndpoint->fromIp4p)
++        log::info("WG: resolved IP4P endpoint to {}:{}", parsedEndpoint->host, parsedEndpoint->port);
++
+     log::info("WG: decoding private key");
+     if (wg_key_from_base64(cfg.private_key, privateKey.c_str()) != 0) {
+         lastError = "Invalid PrivateKey format";
+@@ -194,9 +193,9 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+         return false;
+     }
+ 
+-    log::info("WG: setting endpoint host: {}", endpoint);
+-    strncpy(cfg.endpoint_host, endpoint.c_str(), sizeof(cfg.endpoint_host) - 1);
+-    cfg.endpoint_port = port;
++    log::info("WG: setting endpoint host: {}", parsedEndpoint->host);
++    strncpy(cfg.endpoint_host, parsedEndpoint->host.c_str(), sizeof(cfg.endpoint_host) - 1);
++    cfg.endpoint_port = parsedEndpoint->port;
+     cfg.keepalive_interval = keepalive;
+     cfg.mtu = mtu;
+     if (!presharedKey.empty()) {
+@@ -211,6 +210,7 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+         cfg.has_preshared_key = 0;
+     }
+ 
++    configHasIp4p = parsedEndpoint->fromIp4p;
+     tunnelIP = address;
+     allowedIps = std::move(allowed);
+     log::info("WG: parseConfigFile completed successfully");
+@@ -243,7 +243,7 @@ bool WireGuardManager::connect() {
+             return false;
+         }
+ 
+-        if (!configLoaded) {
++        if (!configLoaded || configHasIp4p) {
+             log::info("WG: parsing config file");
+             if (!parseConfigFile(CONFIG_PATH, config)) {
+                 log::error("WG: parseConfigFile failed: {}", lastError);
+diff --git a/tests/test_wireguard_endpoint.cpp b/tests/test_wireguard_endpoint.cpp
+new file mode 100644
+index 0000000..a3872b7
+--- /dev/null
++++ b/tests/test_wireguard_endpoint.cpp
+@@ -0,0 +1,133 @@
++#include "test_util.hpp"
++
++#include "network/wireguard_endpoint.hpp"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++using akira::net::buildDnsAaaaQuery;
++using akira::net::parseDnsAaaaResponse;
++using akira::net::parseIp4pEndpoint;
++using akira::net::parseWireGuardEndpoint;
++
++TEST(ip4p_decodes_natmap_example)
++{
++    const auto endpoint = parseIp4pEndpoint("2001::0355:0101:0101");
++    REQUIRE(endpoint.has_value());
++    CHECK_EQ(endpoint->host, std::string("1.1.1.1"));
++    CHECK_EQ(endpoint->port, std::uint16_t{853});
++    CHECK(endpoint->fromIp4p);
++}
++
++TEST(ip4p_accepts_bracketed_literal_and_maximum_values)
++{
++    const auto bracketed = parseWireGuardEndpoint("[2001::0355:0101:0101]");
++    REQUIRE(bracketed.has_value());
++    CHECK_EQ(bracketed->host, std::string("1.1.1.1"));
++    CHECK_EQ(bracketed->port, std::uint16_t{853});
++
++    const auto maximum = parseIp4pEndpoint("2001::ffff:ffff:ffff");
++    REQUIRE(maximum.has_value());
++    CHECK_EQ(maximum->host, std::string("255.255.255.255"));
++    CHECK_EQ(maximum->port, std::uint16_t{65535});
++}
++
++TEST(ip4p_rejects_invalid_prefix_port_and_text)
++{
++    CHECK(!parseIp4pEndpoint("2002::0355:0101:0101"));
++    CHECK(!parseIp4pEndpoint("2001:db8::1"));
++    CHECK(!parseIp4pEndpoint("2001::0000:0101:0101"));
++    CHECK(!parseIp4pEndpoint("not-an-ip4p-address"));
++    CHECK(!parseIp4pEndpoint(""));
++}
++
++TEST(wireguard_regular_endpoints_are_unchanged)
++{
++    const auto domain = parseWireGuardEndpoint("vpn.example.com:51820");
++    REQUIRE(domain.has_value());
++    CHECK_EQ(domain->host, std::string("vpn.example.com"));
++    CHECK_EQ(domain->port, std::uint16_t{51820});
++    CHECK(!domain->fromIp4p);
++
++    const auto ipv4 = parseWireGuardEndpoint("192.0.2.10:1234");
++    REQUIRE(ipv4.has_value());
++    CHECK_EQ(ipv4->host, std::string("192.0.2.10"));
++    CHECK_EQ(ipv4->port, std::uint16_t{1234});
++
++    const auto ipv6 = parseWireGuardEndpoint("[2001:db8::1]:51820");
++    REQUIRE(ipv6.has_value());
++    CHECK_EQ(ipv6->host, std::string("2001:db8::1"));
++    CHECK_EQ(ipv6->port, std::uint16_t{51820});
++}
++
++TEST(wireguard_rejects_invalid_ports_and_unbracketed_ipv6)
++{
++    CHECK(!parseWireGuardEndpoint("vpn.example.com:0"));
++    CHECK(!parseWireGuardEndpoint("vpn.example.com:65536"));
++    CHECK(!parseWireGuardEndpoint("vpn.example.com:http"));
++    CHECK(!parseWireGuardEndpoint(":51820"));
++    CHECK(!parseWireGuardEndpoint("2001:db8::1"));
++    CHECK(!parseWireGuardEndpoint(""));
++}
++
++TEST(dns_aaaa_query_uses_standard_wire_format)
++{
++    const auto query = buildDnsAaaaQuery("ip4p.example.com", 0x1234);
++    REQUIRE(query.has_value());
++    REQUIRE(query->size() == 34);
++    CHECK_EQ((*query)[0], std::uint8_t{0x12});
++    CHECK_EQ((*query)[1], std::uint8_t{0x34});
++    CHECK_EQ((*query)[2], std::uint8_t{0x01});
++    CHECK_EQ((*query)[5], std::uint8_t{0x01});
++    CHECK_EQ((*query)[query->size() - 4], std::uint8_t{0x00});
++    CHECK_EQ((*query)[query->size() - 3], std::uint8_t{0x1c});
++    CHECK_EQ((*query)[query->size() - 2], std::uint8_t{0x00});
++    CHECK_EQ((*query)[query->size() - 1], std::uint8_t{0x01});
++
++    CHECK(!buildDnsAaaaQuery("bad..example.com", 1));
++    CHECK(!buildDnsAaaaQuery("bad example.com", 1));
++    CHECK(!buildDnsAaaaQuery(std::string(64, 'a') + ".example.com", 1));
++}
++
++TEST(dns_aaaa_response_extracts_compressed_ip4p_answer)
++{
++    auto response = buildDnsAaaaQuery("ip4p.example.com", 0x1234).value();
++    response[2] = 0x81;
++    response[3] = 0x80;
++    response[7] = 1;
++    const std::vector<std::uint8_t> answer{
++        0xc0, 0x0c,                         // Compressed owner name.
++        0x00, 0x1c, 0x00, 0x01,             // AAAA, IN.
++        0x00, 0x00, 0x00, 0x3c,             // TTL.
++        0x00, 0x10,                         // 16-byte RDATA.
++        0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0,
++        0x03, 0x55, 0x01, 0x01, 0x01, 0x01, // 1.1.1.1:853.
++    };
++    response.insert(response.end(), answer.begin(), answer.end());
++
++    const auto addresses = parseDnsAaaaResponse(response, 0x1234);
++    REQUIRE(addresses.has_value());
++    REQUIRE(addresses->size() == 1);
++    CHECK_EQ((*addresses)[0][10], std::uint8_t{0x03});
++    CHECK_EQ((*addresses)[0][11], std::uint8_t{0x55});
++    CHECK_EQ((*addresses)[0][15], std::uint8_t{0x01});
++}
++
++TEST(dns_aaaa_response_rejects_invalid_messages)
++{
++    auto response = buildDnsAaaaQuery("ip4p.example.com", 0x1234).value();
++    response[2] = 0x81;
++    response[3] = 0x80;
++    CHECK(parseDnsAaaaResponse(response, 0x1234).has_value());
++    CHECK(!parseDnsAaaaResponse(response, 0x1235));
++    response[3] = 0x83; // NXDOMAIN.
++    CHECK(!parseDnsAaaaResponse(response, 0x1234));
++
++    const std::vector<std::uint8_t> truncated(12, 0);
++    CHECK(!parseDnsAaaaResponse(truncated, 0));
++
++    // A question name pointing to itself must not loop forever.
++    std::vector<std::uint8_t> loop{0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 0x1c, 0, 1};
++    CHECK(!parseDnsAaaaResponse(loop, 0x1234));
++}
+diff --git a/website/docs/advanced/wireguard.md b/website/docs/advanced/wireguard.md
+index 6481bee..01e84e1 100644
+--- a/website/docs/advanced/wireguard.md
++++ b/website/docs/advanced/wireguard.md
+@@ -47,8 +47,24 @@ Endpoint = <YOUR WG ENDPOINT HERE>:57820
+ PersistentKeepalive = 30
+ ```
+ 
++### IP4P endpoints
++
++If your WireGuard server uses NATMap, akira can resolve an [IP4P address](https://github.com/heiher/natmap#ip4p-address) instead of a regular hostname and port. Publish the IP4P value as the domain's AAAA record and omit the port from `Endpoint`:
++
++```ini
++Endpoint = ip4p.example.com
++```
++
++You can also enter the IP4P IPv6 literal directly:
++
++```ini
++Endpoint = 2001::0355:0101:0101
++```
++
++The example above connects to `1.1.1.1:853`. IP4P domains are resolved again on every connection so updated NAT mappings are picked up. On Switch, akira queries AAAA records through the current IPv4 DNS servers, so the Wi-Fi connection does not need an IPv6 address or IPv6 route. Regular `host:port` endpoints are unchanged.
++
+ :::warning
+-You have to be externally reachable and not behind CGNAT.
++When not using IP4P or another NAT mapping, you have to be externally reachable and not behind CGNAT.
+ :::
+ 
+ Your mileage will vary. This is an early release and still jitters, so it's capped to 720p at a max of 15k bitrate. In my tests the actual bitrate negotiated with the PS5 never got past 6k.

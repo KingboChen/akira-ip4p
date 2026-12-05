@@ -10,6 +10,7 @@
 #include <arisa/theme/glass.hpp>
 #include <arisa/theme/typography.hpp>
 
+#include <utility>
 #include <vector>
 
 namespace akira::network::ui {
@@ -20,9 +21,10 @@ namespace controls = ::arisa::controls;
 namespace structure = ::arisa::structure;
 namespace theme = ::arisa::theme;
 
-TunnelSection::TunnelSection(TunnelControl& control, const app::Strings& strings)
+TunnelSection::TunnelSection(TunnelControl& control, const app::Strings& strings, std::string idPrefix)
     : control(&control)
     , strings(&strings)
+    , idPrefix(std::move(idPrefix))
 {
 }
 
@@ -53,7 +55,7 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
         }
         rows.push_back(components::LabeledContent(strings->text("akira/network/wg_status_label"),
             components::Text(shown).foreground_style(tone))
-                           .id(composition::ElementKey{ "tunnel.status" }));
+                           .id(composition::ElementKey{ idPrefix + ".status" }));
         if (status.connected)
             rows.push_back(components::LabeledContent(strings->text("akira/network/wg_tunnel_ip_label"), status.address));
         if (!status.connected && !status.error.empty())
@@ -66,12 +68,12 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
             rows.push_back(components::Button(strings->text("akira/network/wg_disconnect"),
                 components::Image::SystemName{ "logout" }, [control = control] { control->disconnect(); })
                                .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
-                               .id(composition::ElementKey{ "tunnel.disconnect" }));
+                               .id(composition::ElementKey{ idPrefix + ".disconnect" }));
         else
             rows.push_back(components::Button(strings->text("akira/network/wg_connect"),
                 components::Image::SystemName{ "lock" }, [control = control] { control->connect(); })
                                .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
-                               .id(composition::ElementKey{ "tunnel.connect" }));
+                               .id(composition::ElementKey{ idPrefix + ".connect" }));
     }
     return structure::Section(
         structure::Section::Labels{ .header = components::Text(strings->text("akira/network/wireguard")) }, std::move(rows));

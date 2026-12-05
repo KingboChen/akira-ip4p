@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include <arisa/composition/component.hpp>
 #include <arisa/composition/context.hpp>
 #include <arisa/composition/element.hpp>
@@ -13,7 +15,7 @@ class TunnelSection final : public ::arisa::composition::Component {
 public:
     static constexpr bool is_section = true;
 
-    TunnelSection(TunnelControl& control, const app::Strings& strings);
+    TunnelSection(TunnelControl& control, const app::Strings& strings, std::string idPrefix = "tunnel");
 
     bool operator==(const TunnelSection& other) const = default;
 
@@ -22,6 +24,7 @@ public:
 private:
     TunnelControl* control;
     const app::Strings* strings;
+    std::string idPrefix;
 };
 
 }

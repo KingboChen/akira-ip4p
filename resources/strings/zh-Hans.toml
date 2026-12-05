@@ -1234,6 +1234,8 @@
 "akira/stream_menu/opt_compact" = "Compact"
 "akira/stream_menu/opt_disconnect" = "Disconnect"
 "akira/stream_menu/opt_disconnect_sleep" = "Disconnect & sleep"
+"akira/stream_menu/opt_reconnect" = "重新连接"
+"akira/stream_menu/opt_reconnect_tunnel" = "重建 WireGuard 并重新连接"
 "akira/stream_menu/opt_full" = "Full"
 "akira/stream_menu/opt_off" = "Off"
 "akira/stream_menu/panel_colour" = "Colour"
