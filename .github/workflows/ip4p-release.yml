@@ -1,0 +1,248 @@
+name: Build akira-ip4p release
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and replace the artifact for the current build ID
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '17 2 * * *'
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/ip4p-release.yml
+      - .github/patches/ip4p-support.patch
+      - .github/patches/connection-recovery.patch
+      - .github/patches/ssid-policy.patch
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: ip4p-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout automation branch
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream and choose release version
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUTOMATION_SHA=$(git rev-parse HEAD)
+          PATCH_PATH=.github/patches/ip4p-support.patch
+          RECOVERY_PATCH_PATH=.github/patches/connection-recovery.patch
+          SSID_POLICY_PATCH_PATH=.github/patches/ssid-policy.patch
+          WORKFLOW_PATH=.github/workflows/ip4p-release.yml
+
+          git config user.name "KingboChen"
+          git config user.email "noreply@github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/chiaki-ng/akira.git
+          git fetch upstream master
+          git reset --hard upstream/master
+          git rm -r --ignore-unmatch .github/workflows > /dev/null
+          git checkout "$AUTOMATION_SHA" -- .github/workflows "$PATCH_PATH" "$RECOVERY_PATCH_PATH" "$SSID_POLICY_PATCH_PATH" README.md
+
+          AUTH_HEADER=$(git config --get http.https://github.com/.extraheader)
+          TOKEN_BASE64=${AUTH_HEADER##* }
+          GH_TOKEN=$(printf '%s' "$TOKEN_BASE64" | base64 --decode | cut -d: -f2-)
+          export GH_TOKEN
+          export GH_REPO="$GITHUB_REPOSITORY"
+          echo "GH_TOKEN=$GH_TOKEN" >> "$GITHUB_ENV"
+          echo "GH_REPO=$GH_REPO" >> "$GITHUB_ENV"
+
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+          UPSTREAM_VERSION=$(sed -n 's/^set(AKIRA_VERSION_NX "\([^"]*\)")$/\1/p' cmake/version.cmake)
+          if [[ -z "$UPSTREAM_VERSION" ]]; then
+            VERSION_MAJOR=$(sed -n 's/^set(VERSION_MAJOR "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
+            VERSION_MINOR=$(sed -n 's/^set(VERSION_MINOR "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
+            VERSION_PATCH=$(sed -n 's/^set(VERSION_PATCH "\([0-9][0-9]*\)")$/\1/p' cmake/version.cmake)
+            UPSTREAM_VERSION="$VERSION_MAJOR.$VERSION_MINOR.$VERSION_PATCH"
+          fi
+          if [[ ! "$UPSTREAM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cannot determine upstream version" >&2
+            exit 1
+          fi
+
+          PATCH_BLOB=$(git rev-parse "$AUTOMATION_SHA:$PATCH_PATH")
+          RECOVERY_PATCH_BLOB=$(git rev-parse "$AUTOMATION_SHA:$RECOVERY_PATCH_PATH")
+          SSID_POLICY_PATCH_BLOB=$(git rev-parse "$AUTOMATION_SHA:$SSID_POLICY_PATCH_PATH")
+          WORKFLOW_BLOB=$(git rev-parse "$AUTOMATION_SHA:$WORKFLOW_PATH")
+          BUILD_ID=$(printf '%s\n' "$UPSTREAM_SHA" "$PATCH_BLOB" "$RECOVERY_PATCH_BLOB" "$SSID_POLICY_PATCH_BLOB" "$WORKFLOW_BLOB" | sha256sum | cut -c1-12)
+          RELEASES_JSON="$RUNNER_TEMP/ip4p-releases.json"
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -s 'add' > "$RELEASES_JSON"
+
+          RELEASE_TAG=$(jq -r --arg marker "IP4P-Build-ID: $BUILD_ID" \
+            'map(select((.body // "") | contains($marker)) | .tag_name) | first // empty' \
+            "$RELEASES_JSON")
+          if [[ -n "$RELEASE_TAG" ]]; then
+            RELEASE_EXISTS=true
+            RELEASE_REVISION=${RELEASE_TAG##*.}
+          else
+            RELEASE_EXISTS=false
+            RELEASE_PREFIX="v$UPSTREAM_VERSION-ip4p."
+            RELEASE_REVISION=$(jq -r --arg prefix "$RELEASE_PREFIX" \
+              '[.[] | .tag_name | select(startswith($prefix)) | ltrimstr($prefix) | select(test("^[0-9]+$")) | tonumber]
+               | if length == 0 then 1 else max + 1 end' "$RELEASES_JSON")
+            RELEASE_TAG="$RELEASE_PREFIX$RELEASE_REVISION"
+          fi
+
+          echo "AUTOMATION_SHA=$AUTOMATION_SHA" >> "$GITHUB_ENV"
+          echo "UPSTREAM_SHA=$UPSTREAM_SHA" >> "$GITHUB_ENV"
+          echo "UPSTREAM_VERSION=$UPSTREAM_VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_REVISION=$RELEASE_REVISION" >> "$GITHUB_ENV"
+          echo "RELEASE_EXISTS=$RELEASE_EXISTS" >> "$GITHUB_ENV"
+          echo "PATCH_PATH=$PATCH_PATH" >> "$GITHUB_ENV"
+          echo "RECOVERY_PATCH_PATH=$RECOVERY_PATCH_PATH" >> "$GITHUB_ENV"
+          echo "SSID_POLICY_PATCH_PATH=$SSID_POLICY_PATCH_PATH" >> "$GITHUB_ENV"
+          echo "Release version: $RELEASE_TAG"
+
+      - name: Check whether a build is needed
+        id: release-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          FORCE=$(jq -r '.inputs.force // false' "$GITHUB_EVENT_PATH")
+          if [[ "$FORCE" == "true" ]]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$RELEASE_EXISTS" == "true" ]]; then
+            echo "Build ID $BUILD_ID already has release $RELEASE_TAG; skipping build"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply IP4P, connection recovery and SSID policy patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --3way "$PATCH_PATH"
+          git apply --3way "$RECOVERY_PATCH_PATH"
+          git apply --3way "$SSID_POLICY_PATCH_PATH"
+
+      - name: Run IP4P, recovery and SSID policy unit tests
+        if: steps.release-check.outputs.needed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/tests
+          c++ -std=c++23 -Wall -Wextra -Werror -Iinclude -Itests \
+            tests/test_main.cpp tests/test_wireguard_endpoint.cpp tests/test_tunnel_recovery.cpp \
+            tests/test_wireguard_network_policy.cpp \
+            source/network/wireguard_endpoint.cpp \
+            -o build/tests/ip4p_tests
+          ./build/tests/ip4p_tests
+
+      - name: Commit synchronized upstream and patches to master
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -A
+          if git diff --cached --quiet; then
+            echo "master already matches upstream $UPSTREAM_SHA plus the IP4P patches"
+          else
+            git commit -m "Sync upstream ${UPSTREAM_SHA:0:7} and apply IP4P patches" \
+              -m "Upstream: $UPSTREAM_SHA"
+            git push --force-with-lease=refs/heads/master:"$AUTOMATION_SHA" origin HEAD:master
+          fi
+          echo "RELEASE_TARGET_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Log in to Container Registry
+        if: steps.release-check.outputs.needed == 'true'
+        shell: bash
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Set up Docker Buildx
+        if: steps.release-check.outputs.needed == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build Akira NRO
+        if: steps.release-check.outputs.needed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf git@github.com:
+          git submodule sync --recursive
+          git submodule update --init --recursive
+          make build-nx CLOUD=false BUILD_CHANNEL=release VERSION_PRERELEASE="ip4p.$RELEASE_REVISION"
+
+      - name: Publish NRO release
+        if: steps.release-check.outputs.needed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s build/arisa-nx/akira.nro
+          mkdir -p dist
+          cp build/arisa-nx/akira.nro dist/akira-ip4p.nro
+          NRO_SIZE=$(stat -c '%s' dist/akira-ip4p.nro)
+          NRO_SHA256=$(sha256sum dist/akira-ip4p.nro | cut -d' ' -f1)
+          (cd dist && sha256sum akira-ip4p.nro > SHA256SUMS)
+
+          cat > dist/release-notes.md <<EOF
+          ## akira-ip4p $UPSTREAM_VERSION（修订 $RELEASE_REVISION）
+
+          基于 chiaki-ng/akira 的 IP4P 分支，由 GitHub Actions 自动测试和构建。
+
+          ### 主要功能
+
+          - WireGuard Endpoint 支持 NATMap IP4P 域名和 IPv6 字面量。
+          - Switch 通过当前 IPv4 DNS 服务器查询 AAAA，无需本机 IPv6 地址或路由。
+          - 锁屏恢复、Wi-Fi 重连/切换及 DDNS 地址变化时自动重建 WireGuard。
+          - 可指定绕过 WireGuard 的 Wi-Fi SSID；该网络自动断开，其他 SSID 自动连接。
+          - 首页提供 WireGuard 状态、当前 Wi-Fi 和连接按钮；游戏会话菜单提供两种重新连接方式。
+          - 每 30 秒检查 Endpoint；DNS 查询失败或同一 SSID 内手动断开后不会擅自重连。
+
+          ### 使用方法
+
+          1. 下载 akira-ip4p.nro，复制到 TF 卡的 /switch/ 目录或已有 Akira 目录。
+          2. 编辑 /switch/akira/wg0.conf，在 [Peer] 中设置不带端口的 Endpoint = ip4p.example.com。
+          3. 确保该域名的 AAAA 记录是 NATMap 发布的 IP4P 地址，然后从首页发起 WireGuard 连接。
+          4. 如需按网络绕过，在“设置 → 网络 → WireGuard 绕过 Wi-Fi（SSID）”填写准确名称；留空关闭此功能。
+          5. 锁屏后如果游戏画面冻结，在会话菜单选择“重新连接”或“重建 WireGuard 并重新连接”。
+
+          也可以直接把 IP4P IPv6 字面量填入 Endpoint。给域名追加端口会按普通 Endpoint 处理，不会进行 IP4P 解析。
+          SSID 精确匹配且区分大小写；命中时不提供手动连接按钮，切换到其他 SSID 后自动恢复。
+
+          完整说明：https://github.com/$GH_REPO#readme
+
+          ### 构建信息
+
+          - 上游版本：$UPSTREAM_VERSION
+          - 上游提交：$UPSTREAM_SHA
+          - NRO 大小：$NRO_SIZE 字节
+          - NRO SHA-256：$NRO_SHA256
+
+          <!-- IP4P-Build-ID: $BUILD_ID -->
+          EOF
+
+          if [[ "$RELEASE_EXISTS" == "true" ]]; then
+            gh release upload "$RELEASE_TAG" dist/akira-ip4p.nro dist/SHA256SUMS --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "akira-ip4p $RELEASE_TAG" \
+              --notes-file dist/release-notes.md \
+              --prerelease=false \
+              --latest
+          else
+            gh release create "$RELEASE_TAG" dist/akira-ip4p.nro dist/SHA256SUMS \
+              --target "$RELEASE_TARGET_SHA" \
+              --title "akira-ip4p $RELEASE_TAG" \
+              --notes-file dist/release-notes.md \
+              --latest
+          fi

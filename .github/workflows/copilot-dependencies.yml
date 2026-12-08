@@ -1,0 +1,125 @@
+name: Schedule Copilot dependency maintenance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: copilot-dependencies
+  cancel-in-progress: false
+
+jobs:
+  create-task:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.COPILOT_PAT || secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect outdated direct submodules
+        id: dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf git@github.com:
+          git submodule sync
+          git submodule update --init
+          : > "$RUNNER_TEMP/outdated-submodules.txt"
+
+          while read -r SHA NAME REST; do
+            SHA=${SHA#[-+U]}
+            TRACKED=$(git config -f .gitmodules --get "submodule.$NAME.branch" || true)
+            if [[ -n "$TRACKED" ]]; then
+              REF="origin/$TRACKED"
+            else
+              REF=$(git -C "$NAME" symbolic-ref --quiet --short refs/remotes/origin/HEAD || true)
+              if [[ -z "$REF" ]]; then
+                git -C "$NAME" remote set-head origin --auto >/dev/null 2>&1 || true
+                REF=$(git -C "$NAME" symbolic-ref --quiet --short refs/remotes/origin/HEAD || true)
+              fi
+            fi
+            if [[ -z "$REF" ]]; then
+              echo "$NAME: unable to determine upstream default branch" >> "$RUNNER_TEMP/outdated-submodules.txt"
+              continue
+            fi
+            REMOTE=${REF%%/*}
+            BRANCH=${REF#*/}
+            git -C "$NAME" fetch --quiet "$REMOTE" "$BRANCH"
+            LATEST=$(git -C "$NAME" rev-parse "$REMOTE/$BRANCH")
+            if [[ "$SHA" != "$LATEST" ]]; then
+              printf '%s %s %s\n' "$NAME" "$SHA" "$LATEST" >> "$RUNNER_TEMP/outdated-submodules.txt"
+            fi
+          done < <(git submodule status)
+
+          if [[ -s "$RUNNER_TEMP/outdated-submodules.txt" ]]; then
+            {
+              echo 'report<<REPORT_EOF'
+              cat "$RUNNER_TEMP/outdated-submodules.txt"
+              echo 'REPORT_EOF'
+              echo 'needed=true'
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo 'No direct submodule updates found.'
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create dependency maintenance issue
+        if: steps.dependencies.outputs.needed == 'true'
+        id: issue
+        shell: bash
+        env:
+          REPORT: ${{ steps.dependencies.outputs.report }}
+        run: |
+          set -euo pipefail
+          gh label create ai-dependencies --color 0366D6 --description 'AI-assisted dependency maintenance' --force
+          gh label create ai-copilot --color 0E8A16 --description 'Assign this issue to Copilot coding agent' --force
+
+          EXISTING=$(gh issue list --state open --label ai-dependencies --limit 1 --json number | jq -r '.[0].number // empty')
+          if [[ -n "$EXISTING" ]]; then
+            gh issue comment "$EXISTING" --body "Weekly dependency check still found updates:\n\n\`\`\`text\n$REPORT\n\`\`\`"
+            echo "number=$EXISTING" >> "$GITHUB_OUTPUT"
+            echo "Reusing open dependency issue #$EXISTING."
+            exit 0
+          fi
+
+          ISSUE_URL=$(gh issue create --label ai-dependencies \
+            --title "Review and update project dependencies" \
+            --body-file - <<EOF
+          Copilot coding agent: update outdated dependencies conservatively and create a pull request targeting \`master\`.
+
+          ## Outdated direct submodules
+
+          \`\`\`text
+          $REPORT
+          \`\`\`
+
+          ## Required outcome
+
+          - Update only dependencies with a clear compatibility path; explain any dependency intentionally left unchanged.
+          - Preserve all IP4P and WireGuard recovery behavior and existing local patches.
+          - Review \`apps/akira-companion\` for Go dependency updates only when the update is safe and reproducible.
+          - Run focused unit tests, companion tests/builds, and the relevant CI builds.
+          - Do not push directly to \`master\`, merge the PR, publish releases, change secrets, or weaken workflow permissions.
+          - Keep unrelated refactoring out of this PR and document compatibility risks in the PR body.
+          EOF
+          )
+          ISSUE_NUMBER=$(printf '%s' "$ISSUE_URL" | sed -n 's#.*/issues/\([0-9][0-9]*\).*#\1#p')
+          test -n "$ISSUE_NUMBER"
+          echo "number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Created dependency issue #$ISSUE_NUMBER."
+
+      - name: Start Copilot coding agent
+        if: steps.dependencies.outputs.needed == 'true'
+        uses: ./.github/actions/assign-copilot
+        with:
+          issue-number: ${{ steps.issue.outputs.number }}
+          token: ${{ secrets.COPILOT_PAT || secrets.GITHUB_TOKEN }}

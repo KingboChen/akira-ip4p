@@ -38,6 +38,7 @@ public:
     bool loadConfig();
     bool connect();
     void disconnect();
+    bool endpointChanged();
     bool isConnected() const;
     std::string getTunnelIP() const;
     std::string getLastError() const;
@@ -61,10 +62,13 @@ private:
     WgTunnel* tunnel = nullptr;
     WgConfig config = {};
     bool configLoaded = false;
+    bool configHasIp4p = false;
     bool connecting = false;
     std::atomic<bool> connected{false};
     std::string lastError;
     std::string tunnelIP;
+    std::string configuredEndpoint;
+    std::string connectedEndpointFingerprint;
     std::vector<RoutingNetworkProvider::Prefix> allowedIps;
     std::shared_ptr<TunnelStack> stack;
     mutable std::mutex mutex;

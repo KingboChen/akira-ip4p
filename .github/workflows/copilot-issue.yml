@@ -1,0 +1,27 @@
+name: Assign labeled issues to Copilot
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: copilot-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  assign:
+    if: github.event.label.name == 'ai-copilot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout automation
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Start Copilot coding agent
+        uses: ./.github/actions/assign-copilot
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          token: ${{ secrets.COPILOT_PAT || secrets.GITHUB_TOKEN }}

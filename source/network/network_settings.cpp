@@ -40,6 +40,8 @@ void NetworkSettings::read(const toml::table& config)
     }
     if (auto val = network["companion_port"].value<int64_t>())
         companion = static_cast<int>(*val);
+    if (auto val = network["wireguard_bypass_ssid"].value<std::string>())
+        bypassSsid = *val;
 
     if (auto val = config["stream"]["auto_reconnect"].value<bool>())
         reconnect = *val;
@@ -55,6 +57,7 @@ void NetworkSettings::write(toml::table& config) const
     if (!subnets.empty()) network.insert("discovery_subnets", subnets);
     if (!dnsServers.empty()) network.insert("custom_dns", CustomDns::formatServers(dnsServers));
     network.insert("companion_port", companion);
+    if (!bypassSsid.empty()) network.insert("wireguard_bypass_ssid", bypassSsid);
     config.insert("network", std::move(network));
 
     if (!reconnect)

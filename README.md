@@ -1,6 +1,75 @@
-# Akira
+# akira-ip4p
+
+**akira-ip4p 是运行在 Nintendo Switch 上的 PlayStation Remote Play 客户端。** 它基于 [chiaki-ng/akira](https://github.com/chiaki-ng/akira)，新增 WireGuard NATMap IP4P Endpoint 支持：即使 Switch 没有 IPv6 地址，也能通过 IPv4 DNS 查询域名的 AAAA 记录，自动获得 WireGuard 服务器的公网 IPv4 地址和端口。GitHub Actions 会自动同步上游、运行测试并发布可安装的 NRO；这里发布的版本不是上游官方版本。
 
 ![HOS-Supported](https://img.shields.io/badge/HOS_Version-23.1.0-green) ![Atmosphere](https://img.shields.io/badge/Atmosphere-1.12.1-cyan) ![libnx](https://img.shields.io/badge/libnx-4.12.0-magenta) [![chiaki-ng discord](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Fv10%2Finvites%2FtAMbRuwXDH%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&label=chiaki-ng%20discord&logo=discord&color=5865F2)](https://discord.gg/tAMbRuwXDH)
+
+## 下载与安装
+
+1. 打开[最新正式版](https://github.com/KingboChen/akira-ip4p/releases/latest)，或直接下载 [akira-ip4p.nro](https://github.com/KingboChen/akira-ip4p/releases/latest/download/akira-ip4p.nro)。
+2. 同时可下载 [SHA256SUMS](https://github.com/KingboChen/akira-ip4p/releases/latest/download/SHA256SUMS) 核对文件完整性；每个 Release 正文也列出了 NRO 的 SHA-256。
+3. 将 NRO 复制到 Switch TF 卡的 `/switch/` 目录或已有的 Akira 目录，通过 hbmenu 启动。升级前建议备份 `/switch/akira/wg0.conf`。
+
+## 此分支的修改
+
+- **支持 IP4P 域名**：从 WireGuard `Endpoint` 域名的 AAAA 记录读取 NATMap IP4P 数据，自动得到公网 IPv4 地址和端口。
+- **Switch 无需 IPv6 网络**：通过系统当前配置的 IPv4 DNS 服务器查询 AAAA 记录；Switch 没有 IPv6 地址或 IPv6 路由也可以使用。
+- **支持 IP4P 字面量**：可以直接填写符合 NATMap 格式的 IPv6 地址。
+- **动态更新映射**：使用 IP4P 时，每次发起 WireGuard 连接都会重新解析，以获取最新的 NAT 映射。
+- **锁屏与 Wi-Fi 自动恢复**：锁屏恢复、网络重新就绪或 IP/网关/DNS 变化时，自动重建仍处于启用状态的 WireGuard 隧道；未设置 SSID 绕过时，手动断开后保持断开。
+- **按 Wi-Fi SSID 绕过**：可指定一个不使用 WireGuard 的 Wi-Fi 名称；命中时自动断开并禁止手动连接，切换到其他 SSID 后自动连接。名称精确匹配且区分大小写，留空则关闭按 SSID 自动连接。
+- **首页连接按钮**：首页直接显示 WireGuard 状态、当前 Wi-Fi 和连接/断开按钮，与设置页共用同一状态。
+- **DDNS 自动跟踪**：每 30 秒在后台检查 Endpoint 的实际解析结果，DDNS 或 IP4P 映射变化后自动重建隧道；查询失败时保留当前隧道。
+- **游戏内重新连接**：会话菜单新增“重新连接”和“重建 WireGuard 并重新连接”，用于处理锁屏后画面冻结或隧道更新后的串流恢复。
+- **保持原有用法**：普通 IPv4、IPv6、域名的 `host:port` Endpoint 处理逻辑不变；省略端口的普通地址仍使用默认端口 `51820`。
+- **自动测试与发布**：增加 Endpoint、DNS 报文及 IP4P 解码测试；GitHub Actions 自动同步上游、运行测试、构建 NRO 并发布 Release。
+
+## WireGuard IP4P 使用说明
+
+配置文件位于 Switch TF 卡的 `/switch/akira/wg0.conf`。在 `[Peer]` 中填写**不带端口**的 IP4P 域名：
+
+```ini
+[Peer]
+PublicKey = <你的对端公钥>
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = ip4p.example.com
+PersistentKeepalive = 30
+```
+
+该域名的 AAAA 记录必须是 NATMap 发布的 IP4P 地址。例如：
+
+```ini
+Endpoint = 2001::0355:0101:0101
+```
+
+上面的字面量表示 `1.1.1.1:853`。也可以把同样的值放进域名的 AAAA 记录，再在 `Endpoint` 中填写域名。
+
+> **不要给 IP4P 域名追加端口。** `Endpoint = ip4p.example.com:51820` 会被当作普通 WireGuard Endpoint，不会查询 AAAA，也不会从 IP4P 数据提取端口。
+
+普通 WireGuard 服务器继续使用原来的 `host:port` 格式。IP4P 只负责发现公网地址和端口，不会代替 WireGuard 配置中的密钥、AllowedIPs 等其他项目。
+
+## 连接与恢复
+
+- 在首页的 **WireGuard** 区域查看当前 Wi-Fi、连接或断开，也可以继续使用原设置页入口。
+- 在 **设置 → 网络 → WireGuard 绕过 Wi-Fi（SSID）** 输入一个准确的 Wi-Fi 名称：该网络会自动断开 WireGuard，且不提供手动连接按钮；首次进入或切换到其他 SSID 时自动连接。
+- SSID 按原始字节精确匹配并区分大小写。留空可关闭按 SSID 自动连接；修改或清除设置后，当前网络若不再被排除，会自动恢复。
+- 已启用 WireGuard 时，锁屏恢复、Wi-Fi 重新连接或节点切换会自动重建隧道。设置绕过项后，在同一非绕过 SSID 内手动断开会保持断开，切换到其他 SSID 才重新自动连接；未设置绕过项时保持原有的手动连接行为。
+- 每 30 秒检查一次 DDNS/IP4P 解析结果；变化后自动重建隧道。DNS 暂时失败不会主动断开现有连接。
+- 游戏中打开会话菜单：**重新连接**仅重建串流；**重建 WireGuard 并重新连接**会先重建隧道，再重新连接当前主机。
+- 自动重建 WireGuard 不会强制结束当前串流。如果锁屏后画面仍冻结，请在游戏会话菜单中手动选择上述重连方式。
+
+## 版本号与自动发布
+
+版本标签采用 **`v<上游版本>-ip4p.<修订号>`**，例如 `v1.0.5-ip4p.1`：
+
+- `1.0.5`：构建时对应的上游 Akira 版本。
+- `ip4p.1`：此分支在该上游版本上的第 1 个发布修订。
+
+上游提交、NRO 大小和 SHA-256 会写在对应的 Release 正文，标签不再混入难以阅读的提交哈希。相同上游与自动化内容重复运行不会重复发版；上游或 IP4P 内容变化时会递增修订号，并将新版本设为 **Latest**。每天 02:17 UTC（北京时间 10:17）自动拉取最新上游，将“上游源码＋IP4P 补丁”的实际内容提交回 `master`，再运行测试、构建和发布，因此仓库主线也会持续同步，而不只是构建临时目录同步。同步时保留本仓库的 `.github/workflows`，避免上游 CI 改动破坏自动发布或超出 Actions 令牌权限。也可以手动运行 `Build akira-ip4p release` 工作流。
+
+---
+
+## 上游 Akira 项目
 
 Akira is a hombrew application built with xfangfang's fork of [borealis](https://github.com/xfangfang/borealis) that utilises a forked variant of [chiaki-ng](https://github.com/streetpea/chiaki-ng) on the Nintendo Switch.
 

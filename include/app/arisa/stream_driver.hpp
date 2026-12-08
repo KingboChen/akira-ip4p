@@ -87,6 +87,7 @@ public:
     void cancel() override;
     void reconnect() override;
     void restart() override;
+    void restartWithTunnel() override;
     void resume() override;
     void leave(bool rest) override;
     void goHome() override;

@@ -35,6 +35,7 @@ auto EntrySheet::titleKey(SettingsModel::Entry entry) -> std::string
     {
         case SettingsModel::Entry::Dns: return "akira/settings/custom_dns_prompt";
         case SettingsModel::Entry::UpdateServer: return "akira/settings/simulate_update";
+        case SettingsModel::Entry::WireGuardBypassSsid: return "akira/settings/wg_bypass_ssid_prompt";
         case SettingsModel::Entry::Subnet:
         case SettingsModel::Entry::None: break;
     }
@@ -47,6 +48,7 @@ auto EntrySheet::placeholderKey(SettingsModel::Entry entry) -> std::string
     {
         case SettingsModel::Entry::Dns: return "akira/settings/custom_dns_placeholder";
         case SettingsModel::Entry::UpdateServer: return "akira/settings/dev_update_server_hint";
+        case SettingsModel::Entry::WireGuardBypassSsid: return "akira/settings/wg_bypass_ssid_placeholder";
         case SettingsModel::Entry::Subnet:
         case SettingsModel::Entry::None: break;
     }
@@ -63,12 +65,14 @@ auto EntrySheet::body(composition::Context& context) const -> composition::Eleme
     const auto entered = context.state(text, model->initial(entry));
     const std::string title = strings->text(titleKey(entry));
     controls::TextFieldOptions options{ .prompt = strings->text(placeholderKey(entry)) };
+    const auto keyboard = entry == SettingsModel::Entry::UpdateServer ? provider::KeyboardType::url
+        : entry == SettingsModel::Entry::WireGuardBypassSsid          ? provider::KeyboardType::automatic
+                                                                      : provider::KeyboardType::numbers_and_punctuation;
     return components::VStack(
         components::VStackOptions{ .alignment = components::HorizontalAlignment::leading, .spacing = theme::space::lg },
         components::Text(title).font(theme::Font::headline),
         controls::TextField(title, entered, options)
-            .keyboard_type(entry == SettingsModel::Entry::UpdateServer ? provider::KeyboardType::url
-                                                                        : provider::KeyboardType::numbers_and_punctuation)
+            .keyboard_type(keyboard)
             .id(composition::ElementKey{ "settings-entry.input" }),
         components::HStack(components::HStackOptions{ .spacing = theme::space::md }, components::Spacer(),
             components::Button(strings->text("akira/common/cancel"), components::ButtonRole::cancel,

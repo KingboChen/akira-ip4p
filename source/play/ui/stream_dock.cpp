@@ -251,6 +251,23 @@ auto StreamDock::powerPanel() const -> composition::Element
                            .control_size(components::ControlSize::large)
                            .button_sizing(components::ButtonSizing::flexible)
                            .id(composition::ElementKey{ "stream-dock.sleep" }));
+    if (session.profile)
+    {
+        rows.push_back(components::Button(strings->text("akira/stream_menu/opt_reconnect"),
+            components::Image::SystemName{ "restart_alt" }, [commands = commands] { commands->restart(); })
+                           .font(theme::Font::headline)
+                           .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
+                           .control_size(components::ControlSize::large)
+                           .button_sizing(components::ButtonSizing::flexible)
+                           .id(composition::ElementKey{ "stream-dock.reconnect" }));
+        rows.push_back(components::Button(strings->text("akira/stream_menu/opt_reconnect_tunnel"),
+            components::Image::SystemName{ "lock" }, [commands = commands] { commands->restartWithTunnel(); })
+                           .font(theme::Font::headline)
+                           .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
+                           .control_size(components::ControlSize::large)
+                           .button_sizing(components::ButtonSizing::flexible)
+                           .id(composition::ElementKey{ "stream-dock.reconnect-tunnel" }));
+    }
     rows.push_back(components::Button(strings->text("akira/stream_menu/opt_disconnect"), components::Image::SystemName{ "stop" },
         components::ButtonRole::destructive, [commands = commands] { commands->leave(false); })
                        .font(theme::Font::headline)
