@@ -1,0 +1,852 @@
+diff --git a/include/app/arisa/stream_driver.hpp b/include/app/arisa/stream_driver.hpp
+index 61716d4..cdadea0 100644
+--- a/include/app/arisa/stream_driver.hpp
++++ b/include/app/arisa/stream_driver.hpp
+@@ -87,6 +87,7 @@ public:
+     void cancel() override;
+     void reconnect() override;
+     void restart() override;
++    void restartWithTunnel() override;
+     void resume() override;
+     void leave(bool rest) override;
+     void goHome() override;
+diff --git a/include/app/arisa/wireguard_tunnel.hpp b/include/app/arisa/wireguard_tunnel.hpp
+index a9569b0..20525b1 100644
+--- a/include/app/arisa/wireguard_tunnel.hpp
++++ b/include/app/arisa/wireguard_tunnel.hpp
+@@ -15,6 +15,7 @@ public:
+     auto lastError() const -> std::string override;
+     auto connect() -> bool override;
+     void disconnect() override;
++    auto endpointChanged() -> bool override;
+     void restartSearch() override;
+ 
+ private:
+diff --git a/include/network/tunnel.hpp b/include/network/tunnel.hpp
+index b1d8ff3..104c470 100644
+--- a/include/network/tunnel.hpp
++++ b/include/network/tunnel.hpp
+@@ -14,6 +14,7 @@ public:
+     virtual auto lastError() const -> std::string = 0;
+     virtual auto connect() -> bool = 0;
+     virtual void disconnect() = 0;
++    virtual auto endpointChanged() -> bool { return false; }
+     virtual void restartSearch() = 0;
+ };
+ 
+diff --git a/include/network/tunnel_recovery.hpp b/include/network/tunnel_recovery.hpp
+new file mode 100644
+index 0000000..b7704bb
+--- /dev/null
++++ b/include/network/tunnel_recovery.hpp
+@@ -0,0 +1,68 @@
++#ifndef AKIRA_TUNNEL_RECOVERY_HPP
++#define AKIRA_TUNNEL_RECOVERY_HPP
++
++#include <string>
++#include <utility>
++
++namespace akira::network {
++
++// Platform-independent connection recovery decisions. An empty fingerprint
++// means that the IPv4 network is not ready yet.
++class TunnelRecovery {
++public:
++    enum class Action { None, Reconnect };
++
++    Action observeNetwork(const std::string& current, bool wanted)
++    {
++        if (!wanted)
++        {
++            previous = current;
++            initialized = true;
++            reconnectPending = false;
++            return Action::None;
++        }
++        if (current.empty())
++        {
++            reconnectPending = reconnectPending || initialized;
++            return Action::None;
++        }
++        if (!initialized)
++        {
++            previous = current;
++            initialized = true;
++            reconnectPending = false;
++            return Action::None;
++        }
++
++        const bool changed = previous != current;
++        previous = current;
++        const bool reconnect = reconnectPending || changed;
++        reconnectPending = false;
++        return reconnect ? Action::Reconnect : Action::None;
++    }
++
++    Action observeFocus(bool focused, bool wanted)
++    {
++        if (!focused)
++        {
++            resumePending = resumePending || wanted;
++            return Action::None;
++        }
++        if (!wanted)
++        {
++            resumePending = false;
++            return Action::None;
++        }
++        return std::exchange(resumePending, false) ? Action::Reconnect : Action::None;
++    }
++
++private:
++    std::string previous;
++    bool initialized = false;
++    bool reconnectPending = false;
++    bool resumePending = false;
++};
++
++} // namespace akira::network
++
++#endif // AKIRA_TUNNEL_RECOVERY_HPP
+diff --git a/include/network/ui/tunnel_control.hpp b/include/network/ui/tunnel_control.hpp
+index 11f5ffd..2e94f03 100644
+--- a/include/network/ui/tunnel_control.hpp
++++ b/include/network/ui/tunnel_control.hpp
+@@ -1,11 +1,16 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
++#include <cstdint>
+ #include <memory>
+ #include <string>
+ 
+ #include <arisa/composition/observable.hpp>
+ 
++#include "app/ui_window.hpp"
++#include "network/tunnel_recovery.hpp"
++
+ namespace akira::app {
+ class UiDispatcher;
+ }
+@@ -29,6 +34,7 @@ public:
+     };
+ 
+     TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel);
++    TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel, app::UiWindow& window);
+     ~TunnelControl();
+ 
+     TunnelControl(const TunnelControl&) = delete;
+@@ -37,15 +43,30 @@ public:
+     auto view() const -> const ::arisa::composition::Observable<Status>& { return state; }
+ 
+     void refresh();
++    void tick();
+     void connect();
+     void disconnect();
+ 
+ private:
++    using Clock = std::chrono::steady_clock;
++    static constexpr auto networkInterval = std::chrono::seconds{ 2 };
++    static constexpr auto endpointInterval = std::chrono::seconds{ 30 };
++    enum class Work { Connect, Reconnect, CheckEndpoint };
++
+     auto sampled(bool connecting) const -> Status;
++    static auto networkFingerprint() -> std::string;
++    void focusChanged(bool focused);
++    void run(Work work);
+ 
+     app::UiDispatcher& dispatcher;
+     Tunnel& tunnel;
+     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
++    std::atomic<bool> working{ false };
++    std::atomic<std::uint64_t> generation{ 0 };
++    std::unique_ptr<app::UiWindow::FocusWatch> focusWatch;
++    TunnelRecovery recovery;
++    Clock::time_point nextNetworkSample{};
++    Clock::time_point nextEndpointSample{};
+     ::arisa::composition::Observable<Status> state;
+ };
+ 
+diff --git a/include/network/ui/tunnel_section.hpp b/include/network/ui/tunnel_section.hpp
+index 21f4bd5..ea4175e 100644
+--- a/include/network/ui/tunnel_section.hpp
++++ b/include/network/ui/tunnel_section.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <string>
++
+ #include <arisa/composition/component.hpp>
+ #include <arisa/composition/context.hpp>
+ #include <arisa/composition/element.hpp>
+@@ -13,7 +15,7 @@ class TunnelSection final : public ::arisa::composition::Component {
+ public:
+     static constexpr bool is_section = true;
+ 
+-    TunnelSection(TunnelControl& control, const app::Strings& strings);
++    TunnelSection(TunnelControl& control, const app::Strings& strings, std::string idPrefix = "tunnel");
+ 
+     bool operator==(const TunnelSection& other) const = default;
+ 
+@@ -22,6 +24,7 @@ public:
+ private:
+     TunnelControl* control;
+     const app::Strings* strings;
++    std::string idPrefix;
+ };
+ 
+ }
+diff --git a/include/network/wireguard_endpoint.hpp b/include/network/wireguard_endpoint.hpp
+index 79a7d31..32812c4 100644
+--- a/include/network/wireguard_endpoint.hpp
++++ b/include/network/wireguard_endpoint.hpp
+@@ -33,6 +33,10 @@ std::optional<WireGuardEndpoint> parseIp4pEndpoint(std::string_view value);
+ // port of 51820.
+ std::optional<WireGuardEndpoint> parseWireGuardEndpoint(std::string_view value);
+ 
++// Resolve the current address fingerprint for DDNS change detection. Regular
++// IP literals do not perform DNS; hostnames may resolve to multiple addresses.
++std::optional<std::string> resolveWireGuardEndpointFingerprint(std::string_view value);
++
+ } // namespace akira::net
+ 
+ #endif // AKIRA_WIREGUARD_ENDPOINT_HPP
+diff --git a/include/network/wireguard_manager.hpp b/include/network/wireguard_manager.hpp
+index 6b57fa9..1b0ba41 100644
+--- a/include/network/wireguard_manager.hpp
++++ b/include/network/wireguard_manager.hpp
+@@ -38,6 +38,7 @@ public:
+     bool loadConfig();
+     bool connect();
+     void disconnect();
++    bool endpointChanged();
+     bool isConnected() const;
+     std::string getTunnelIP() const;
+     std::string getLastError() const;
+@@ -66,6 +67,8 @@ private:
+     std::atomic<bool> connected{false};
+     std::string lastError;
+     std::string tunnelIP;
++    std::string configuredEndpoint;
++    std::string connectedEndpointFingerprint;
+     std::vector<RoutingNetworkProvider::Prefix> allowedIps;
+     std::shared_ptr<TunnelStack> stack;
+     mutable std::mutex mutex;
+diff --git a/include/play/ui/stream_commands.hpp b/include/play/ui/stream_commands.hpp
+index bed1a61..1bbbfb5 100644
+--- a/include/play/ui/stream_commands.hpp
++++ b/include/play/ui/stream_commands.hpp
+@@ -15,6 +15,7 @@ public:
+     virtual void cancel() = 0;
+     virtual void reconnect() = 0;
+     virtual void restart() = 0;
++    virtual void restartWithTunnel() { restart(); }
+     virtual void resume() = 0;
+     virtual void leave(bool rest) = 0;
+     virtual void goHome() = 0;
+diff --git a/resources/strings/en.toml b/resources/strings/en.toml
+index bb81f71..3265c5d 100644
+--- a/resources/strings/en.toml
++++ b/resources/strings/en.toml
+@@ -1222,6 +1222,8 @@
+ "akira/stream_menu/opt_compact" = "Compact"
+ "akira/stream_menu/opt_disconnect" = "Disconnect"
+ "akira/stream_menu/opt_disconnect_sleep" = "Disconnect & sleep"
++"akira/stream_menu/opt_reconnect" = "Reconnect"
++"akira/stream_menu/opt_reconnect_tunnel" = "Reconnect & restart WireGuard"
+ "akira/stream_menu/opt_full" = "Full"
+ "akira/stream_menu/opt_off" = "Off"
+ "akira/stream_menu/panel_colour" = "Colour"
+diff --git a/resources/strings/zh-Hans.toml b/resources/strings/zh-Hans.toml
+index 83a9799..7db57bb 100644
+--- a/resources/strings/zh-Hans.toml
++++ b/resources/strings/zh-Hans.toml
+@@ -1234,6 +1234,8 @@
+ "akira/stream_menu/opt_compact" = "Compact"
+ "akira/stream_menu/opt_disconnect" = "Disconnect"
+ "akira/stream_menu/opt_disconnect_sleep" = "Disconnect & sleep"
++"akira/stream_menu/opt_reconnect" = "重新连接"
++"akira/stream_menu/opt_reconnect_tunnel" = "重建 WireGuard 并重新连接"
+ "akira/stream_menu/opt_full" = "Full"
+ "akira/stream_menu/opt_off" = "Off"
+ "akira/stream_menu/panel_colour" = "Colour"
+diff --git a/source/app/arisa/app.cpp b/source/app/arisa/app.cpp
+index 0b075f7..bf875af 100644
+--- a/source/app/arisa/app.cpp
++++ b/source/app/arisa/app.cpp
+@@ -165,7 +165,7 @@ void App::buildScreens()
+         [this] { quitting = true; });
+     padBench.emplace(services, *rumble);
+     tunnel.emplace(services);
+-    tunnelControl.emplace(services.dispatcher, *tunnel);
++    tunnelControl.emplace(services.dispatcher, *tunnel, *window);
+     capture.emplace(*stage);
+     settingsModel.emplace(settings::ui::SettingsModel::Parts{
+         .store = services.store,
+@@ -397,6 +397,8 @@ bool App::frame()
+         screenshots->tick();
+     if (driver)
+         driver->tick();
++    if (tunnelControl)
++        tunnelControl->tick();
+     const auto now = std::chrono::steady_clock::now();
+     if (trophyModel)
+         trophyModel->tick(now);
+diff --git a/source/app/arisa/shell_screen.cpp b/source/app/arisa/shell_screen.cpp
+index c239bf9..690fb6d 100644
+--- a/source/app/arisa/shell_screen.cpp
++++ b/source/app/arisa/shell_screen.cpp
+@@ -45,6 +45,7 @@
+ #include "app/arisa/link_code.hpp"
+ #include "app/arisa/header.hpp"
+ #include "network/ui/network_facts_row.hpp"
++#include "network/ui/tunnel_section.hpp"
+ #include "app/arisa/notice_toast.hpp"
+ #include "app/arisa/rail.hpp"
+ #include "app/version.hpp"
+@@ -236,8 +237,14 @@ auto ShellScreen::pageContent(ShellModel::Page shown) const -> composition::Elem
+     if (shown == ShellModel::Page::Trophies && parts->trophies)
+         return composition::Element(trophies::ui::TrophiesScreen(*parts->trophies, *strings))
+             .id(composition::ElementKey{ "shell.trophies" });
+-    return composition::Element(consoles::ui::ConsoleGrid(*parts->shelf, *parts->consoles, parts->recent, *strings))
+-        .id(composition::ElementKey{ "shell.consoles" });
++    composition::Element grid =
++        composition::Element(consoles::ui::ConsoleGrid(*parts->shelf, *parts->consoles, parts->recent, *strings))
++            .id(composition::ElementKey{ "shell.consoles" });
++    if (parts->settings.tunnel)
++        return components::VStack(components::VStackOptions{ .spacing = theme::Space{ pageSpacing } },
++            network::ui::TunnelSection(*parts->settings.tunnel, *strings, "home-tunnel"),
++            std::move(grid).frame({ .max_width = composition::infinity, .max_height = composition::infinity }));
++    return grid;
+ }
+ 
+ auto ShellScreen::railBand(RailEdge edge) -> float
+diff --git a/source/app/arisa/stream_driver.cpp b/source/app/arisa/stream_driver.cpp
+index 45877ff..bab5231 100644
+--- a/source/app/arisa/stream_driver.cpp
++++ b/source/app/arisa/stream_driver.cpp
+@@ -21,6 +21,7 @@
+ #include "app/notifier.hpp"
+ #include "app/strings.hpp"
+ #include "consoles/console_actions.hpp"
++#include "consoles/discovery_manager.hpp"
+ #include "consoles/host.hpp"
+ #include "consoles/host_catalog.hpp"
+ #include "log/app_log.hpp"
+@@ -687,6 +688,40 @@ void StreamDriver::restart()
+     reconnect();
+ }
+ 
++void StreamDriver::restartWithTunnel()
++{
++    if (!connection || !host || host->isCloud())
++        return;
++    log::info("[ARISA] restarting WireGuard before reconnecting the stream");
++    intentionalDisconnect = true;
++    connection->leave(false);
++    stop();
++    if (!services.wireGuard.configExists())
++    {
++        reconnect();
++        return;
++    }
++
++    services.dispatcher.runOnWorker([weak = weak_from_this(), &wireGuard = services.wireGuard,
++                                        &ui = services.dispatcher] {
++        wireGuard.disconnect();
++        const bool up = wireGuard.connect();
++        ui.post([weak, up] {
++            const auto self = weak.lock();
++            if (!self)
++                return;
++            if (!up)
++            {
++                self->notifier.notify(self->services.strings.format(
++                    "akira/network/wg_error", self->services.wireGuard.getLastError()));
++                return;
++            }
++            self->services.discovery.restartSearch();
++            self->reconnect();
++        });
++    });
++}
++
+ void StreamDriver::goHome()
+ {
+     if (!connection)
+diff --git a/source/app/arisa/wireguard_tunnel.cpp b/source/app/arisa/wireguard_tunnel.cpp
+index 7b2f1e0..0782523 100644
+--- a/source/app/arisa/wireguard_tunnel.cpp
++++ b/source/app/arisa/wireguard_tunnel.cpp
+@@ -40,6 +40,11 @@ void WireGuardTunnel::disconnect()
+     services.wireGuard.disconnect();
+ }
+ 
++auto WireGuardTunnel::endpointChanged() -> bool
++{
++    return services.wireGuard.endpointChanged();
++}
++
+ void WireGuardTunnel::restartSearch()
+ {
+     services.discovery.restartSearch();
+diff --git a/source/network/ui/tunnel_control.cpp b/source/network/ui/tunnel_control.cpp
+index 7b4f772..0a43909 100644
+--- a/source/network/ui/tunnel_control.cpp
++++ b/source/network/ui/tunnel_control.cpp
+@@ -1,8 +1,14 @@
+ #include "network/ui/tunnel_control.hpp"
+ 
++#include <format>
++
+ #include "app/ui_dispatcher.hpp"
+ #include "network/tunnel.hpp"
+ 
++#ifdef __SWITCH__
++#include <switch.h>
++#endif
++
+ namespace akira::network::ui {
+ 
+ TunnelControl::TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel)
+@@ -12,9 +18,18 @@ TunnelControl::TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel)
+ {
+ }
+ 
++TunnelControl::TunnelControl(app::UiDispatcher& dispatcher, Tunnel& tunnel, app::UiWindow& window)
++    : dispatcher(dispatcher)
++    , tunnel(tunnel)
++    , state(sampled(false))
++{
++    focusWatch = window.watchFocus([this](bool focused) { focusChanged(focused); });
++}
++
+ TunnelControl::~TunnelControl()
+ {
+     alive->store(false);
++    focusWatch.reset();
+ }
+ 
+ auto TunnelControl::sampled(bool connecting) const -> Status
+@@ -29,34 +44,106 @@ auto TunnelControl::sampled(bool connecting) const -> Status
+     };
+ }
+ 
++auto TunnelControl::networkFingerprint() -> std::string
++{
++#ifdef __SWITCH__
++    u32 address = 0;
++    u32 mask = 0;
++    u32 gateway = 0;
++    u32 primaryDns = 0;
++    u32 secondaryDns = 0;
++    if (R_FAILED(nifmGetCurrentIpConfigInfo(&address, &mask, &gateway, &primaryDns, &secondaryDns)) || address == 0)
++        return {};
++    return std::format("{}:{}:{}:{}", address, gateway, primaryDns, secondaryDns);
++#else
++    return "host-network";
++#endif
++}
++
+ void TunnelControl::refresh()
+ {
+     state.set(sampled(state.get().connecting));
+ }
+ 
+-void TunnelControl::connect()
++void TunnelControl::focusChanged(bool focused)
+ {
+-    if (state.get().connecting)
++    const Status status = state.get();
++    if (recovery.observeFocus(focused, status.connected || status.connecting) == TunnelRecovery::Action::Reconnect)
++        run(Work::Reconnect);
++}
++
++void TunnelControl::tick()
++{
++    const auto now = Clock::now();
++    if (now >= nextNetworkSample)
++    {
++        nextNetworkSample = now + networkInterval;
++        refresh();
++        const Status status = state.get();
++        const bool wanted = status.connected || status.connecting;
++        if (recovery.observeNetwork(networkFingerprint(), wanted) == TunnelRecovery::Action::Reconnect)
++            run(Work::Reconnect);
++    }
++
++    if (now >= nextEndpointSample && state.get().connected && !working.load())
++    {
++        nextEndpointSample = now + endpointInterval;
++        run(Work::CheckEndpoint);
++    }
++}
++
++void TunnelControl::run(Work work)
++{
++    if (working.exchange(true))
+         return;
+-    state.set(sampled(true));
+-    dispatcher.runOnWorker([this, &ui = dispatcher, &link = tunnel, guard = alive] {
+-        const bool up = link.connect();
++    const std::uint64_t ticket = generation.fetch_add(1) + 1;
++    state.set(sampled(work != Work::CheckEndpoint));
++    dispatcher.runOnWorker([this, &ui = dispatcher, &link = tunnel, guard = alive, work, ticket] {
++        bool up = link.connected();
++        bool attempted = work != Work::CheckEndpoint;
++        if (work == Work::CheckEndpoint && up && ticket == generation.load() && link.endpointChanged())
++            attempted = true;
++
++        if (attempted && ticket == generation.load())
++        {
++            if (work != Work::Connect || up)
++                link.disconnect();
++            up = link.connect();
++        }
+         if (!guard->load())
+             return;
+-        ui.post([this, guard, up, &link] {
++        ui.post([this, guard, up, attempted, &link, ticket] {
+             if (!guard->load())
+                 return;
+-            if (up)
++            working.store(false);
++            if (ticket != generation.load())
++            {
++                link.disconnect();
++                link.restartSearch();
++                state.set(sampled(false));
++                return;
++            }
++            if (up && attempted)
+                 link.restartSearch();
++            nextEndpointSample = Clock::now() + endpointInterval;
+             state.set(sampled(false));
+         });
+     });
+ }
+ 
++void TunnelControl::connect()
++{
++    if (state.get().connecting)
++        return;
++    run(Work::Connect);
++}
++
+ void TunnelControl::disconnect()
+ {
++    generation.fetch_add(1);
+     tunnel.disconnect();
+     tunnel.restartSearch();
++    nextEndpointSample = Clock::now() + endpointInterval;
+     state.set(sampled(false));
+ }
+ 
+diff --git a/source/network/ui/tunnel_section.cpp b/source/network/ui/tunnel_section.cpp
+index 0b89fd6..95699f7 100644
+--- a/source/network/ui/tunnel_section.cpp
++++ b/source/network/ui/tunnel_section.cpp
+@@ -10,6 +10,7 @@
+ #include <arisa/theme/glass.hpp>
+ #include <arisa/theme/typography.hpp>
+ 
++#include <utility>
+ #include <vector>
+ 
+ namespace akira::network::ui {
+@@ -20,9 +21,10 @@ namespace controls = ::arisa::controls;
+ namespace structure = ::arisa::structure;
+ namespace theme = ::arisa::theme;
+ 
+-TunnelSection::TunnelSection(TunnelControl& control, const app::Strings& strings)
++TunnelSection::TunnelSection(TunnelControl& control, const app::Strings& strings, std::string idPrefix)
+     : control(&control)
+     , strings(&strings)
++    , idPrefix(std::move(idPrefix))
+ {
+ }
+ 
+@@ -53,7 +55,7 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
+         }
+         rows.push_back(components::LabeledContent(strings->text("akira/network/wg_status_label"),
+             components::Text(shown).foreground_style(tone))
+-                           .id(composition::ElementKey{ "tunnel.status" }));
++                           .id(composition::ElementKey{ idPrefix + ".status" }));
+         if (status.connected)
+             rows.push_back(components::LabeledContent(strings->text("akira/network/wg_tunnel_ip_label"), status.address));
+         if (!status.connected && !status.error.empty())
+@@ -66,12 +68,12 @@ auto TunnelSection::body(composition::Context& context) const -> composition::El
+             rows.push_back(components::Button(strings->text("akira/network/wg_disconnect"),
+                 components::Image::SystemName{ "logout" }, [control = control] { control->disconnect(); })
+                                .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
+-                               .id(composition::ElementKey{ "tunnel.disconnect" }));
++                               .id(composition::ElementKey{ idPrefix + ".disconnect" }));
+         else
+             rows.push_back(components::Button(strings->text("akira/network/wg_connect"),
+                 components::Image::SystemName{ "lock" }, [control = control] { control->connect(); })
+                                .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
+-                               .id(composition::ElementKey{ "tunnel.connect" }));
++                               .id(composition::ElementKey{ idPrefix + ".connect" }));
+     }
+     return structure::Section(
+         structure::Section::Labels{ .header = components::Text(strings->text("akira/network/wireguard")) }, std::move(rows));
+diff --git a/source/network/wireguard_endpoint.cpp b/source/network/wireguard_endpoint.cpp
+index 8dd7d9e..3ce2166 100644
+--- a/source/network/wireguard_endpoint.cpp
++++ b/source/network/wireguard_endpoint.cpp
+@@ -358,4 +358,56 @@ std::optional<WireGuardEndpoint> parseWireGuardEndpoint(std::string_view value)
+     return WireGuardEndpoint{host, 51820, false};
+ }
+ 
++std::optional<std::string> resolveWireGuardEndpointFingerprint(std::string_view value)
++{
++    const auto endpoint = parseWireGuardEndpoint(value);
++    if (!endpoint)
++        return std::nullopt;
++
++    std::vector<std::string> addresses;
++    in_addr ipv4 = {};
++    in6_addr ipv6 = {};
++    if (inet_pton(AF_INET, endpoint->host.c_str(), &ipv4) == 1
++        || inet_pton(AF_INET6, endpoint->host.c_str(), &ipv6) == 1)
++    {
++        addresses.push_back(endpoint->host);
++    }
++    else
++    {
++        addrinfo hints = {};
++        hints.ai_family = AF_UNSPEC;
++        hints.ai_socktype = SOCK_DGRAM;
++        hints.ai_protocol = IPPROTO_UDP;
++        addrinfo* raw = nullptr;
++        if (getaddrinfo(endpoint->host.c_str(), nullptr, &hints, &raw) != 0)
++            return std::nullopt;
++        const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> resolved(raw, &freeaddrinfo);
++        for (const addrinfo* entry = raw; entry; entry = entry->ai_next)
++        {
++            char host[INET6_ADDRSTRLEN] = {};
++            const void* address = nullptr;
++            if (entry->ai_family == AF_INET && entry->ai_addrlen >= sizeof(sockaddr_in))
++                address = &reinterpret_cast<const sockaddr_in*>(entry->ai_addr)->sin_addr;
++            else if (entry->ai_family == AF_INET6 && entry->ai_addrlen >= sizeof(sockaddr_in6))
++                address = &reinterpret_cast<const sockaddr_in6*>(entry->ai_addr)->sin6_addr;
++            if (address && inet_ntop(entry->ai_family, address, host, sizeof(host)))
++                addresses.emplace_back(host);
++        }
++    }
++
++    if (addresses.empty())
++        return std::nullopt;
++    std::sort(addresses.begin(), addresses.end());
++    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
++    std::string fingerprint;
++    for (const auto& address : addresses)
++    {
++        if (!fingerprint.empty())
++            fingerprint += ',';
++        fingerprint += address;
++    }
++    fingerprint += "|" + std::to_string(endpoint->port);
++    return fingerprint;
++}
++
+ } // namespace akira::net
+diff --git a/source/network/wireguard_manager.cpp b/source/network/wireguard_manager.cpp
+index 6127344..a2e5575 100644
+--- a/source/network/wireguard_manager.cpp
++++ b/source/network/wireguard_manager.cpp
+@@ -211,6 +211,7 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
+     }
+ 
+     configHasIp4p = parsedEndpoint->fromIp4p;
++    configuredEndpoint = endpoint;
+     tunnelIP = address;
+     allowedIps = std::move(allowed);
+     log::info("WG: parseConfigFile completed successfully");
+@@ -229,6 +230,7 @@ bool WireGuardManager::loadConfig() {
+ 
+ bool WireGuardManager::connect() {
+     log::info("WG: connect() entered, acquiring lock");
++    std::string rawEndpoint;
+     {
+         std::lock_guard<std::mutex> lock(mutex);
+         log::info("WG: lock acquired");
+@@ -252,9 +254,11 @@ bool WireGuardManager::connect() {
+             configLoaded = true;
+             log::info("WG: config loaded successfully");
+         }
++        rawEndpoint = configuredEndpoint;
+         connecting = true;
+     }
+ 
++    auto endpointFingerprint = akira::net::resolveWireGuardEndpointFingerprint(rawEndpoint);
+     std::string failure;
+     std::shared_ptr<TunnelStack> opened;
+ 
+@@ -301,6 +305,7 @@ bool WireGuardManager::connect() {
+     }
+     tunnel = handshaking;
+     stack = std::move(opened);
++    connectedEndpointFingerprint = endpointFingerprint.value_or("");
+     log::info("WG: connected and started successfully");
+     connected = true;
+     lastError.clear();
+@@ -319,9 +324,38 @@ void WireGuardManager::disconnect() {
+         wg_close(tunnel);
+         tunnel = nullptr;
+     }
++    connectedEndpointFingerprint.clear();
+     connected = false;
+ }
+ 
++bool WireGuardManager::endpointChanged() {
++    std::string rawEndpoint;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        if (!connected)
++            return false;
++        rawEndpoint = configuredEndpoint;
++    }
++
++    const auto current = akira::net::resolveWireGuardEndpointFingerprint(rawEndpoint);
++    if (!current) {
++        log::warning("WG: endpoint monitoring could not resolve {}; keeping the current tunnel", rawEndpoint);
++        return false;
++    }
++
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!connected)
++        return false;
++    if (connectedEndpointFingerprint.empty()) {
++        connectedEndpointFingerprint = *current;
++        return false;
++    }
++    if (*current == connectedEndpointFingerprint)
++        return false;
++    log::info("WG: endpoint DDNS mapping changed; reconnecting");
++    return true;
++}
++
+ bool WireGuardManager::isConnected() const {
+     return connected;
+ }
+diff --git a/source/play/ui/stream_dock.cpp b/source/play/ui/stream_dock.cpp
+index 475c2c0..e768f61 100644
+--- a/source/play/ui/stream_dock.cpp
++++ b/source/play/ui/stream_dock.cpp
+@@ -251,6 +251,23 @@ auto StreamDock::powerPanel() const -> composition::Element
+                            .control_size(components::ControlSize::large)
+                            .button_sizing(components::ButtonSizing::flexible)
+                            .id(composition::ElementKey{ "stream-dock.sleep" }));
++    if (session.profile)
++    {
++        rows.push_back(components::Button(strings->text("akira/stream_menu/opt_reconnect"),
++            components::Image::SystemName{ "restart_alt" }, [commands = commands] { commands->restart(); })
++                           .font(theme::Font::headline)
++                           .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
++                           .control_size(components::ControlSize::large)
++                           .button_sizing(components::ButtonSizing::flexible)
++                           .id(composition::ElementKey{ "stream-dock.reconnect" }));
++        rows.push_back(components::Button(strings->text("akira/stream_menu/opt_reconnect_tunnel"),
++            components::Image::SystemName{ "lock" }, [commands = commands] { commands->restartWithTunnel(); })
++                           .font(theme::Font::headline)
++                           .button_style(components::ButtonStyle::glass(theme::Glass::clear()))
++                           .control_size(components::ControlSize::large)
++                           .button_sizing(components::ButtonSizing::flexible)
++                           .id(composition::ElementKey{ "stream-dock.reconnect-tunnel" }));
++    }
+     rows.push_back(components::Button(strings->text("akira/stream_menu/opt_disconnect"), components::Image::SystemName{ "stop" },
+         components::ButtonRole::destructive, [commands = commands] { commands->leave(false); })
+                        .font(theme::Font::headline)
+diff --git a/tests/test_tunnel_recovery.cpp b/tests/test_tunnel_recovery.cpp
+new file mode 100644
+index 0000000..2eca041
+--- /dev/null
++++ b/tests/test_tunnel_recovery.cpp
+@@ -0,0 +1,54 @@
++#include "test_util.hpp"
++
++#include "network/tunnel_recovery.hpp"
++
++using akira::network::TunnelRecovery;
++
++TEST(tunnel_recovery_ignores_a_stable_network)
++{
++    TunnelRecovery recovery;
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::None);
++}
++
++TEST(tunnel_recovery_reconnects_after_network_loss_even_with_the_same_address)
++{
++    TunnelRecovery recovery;
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("", true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::Reconnect);
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::None);
++}
++
++TEST(tunnel_recovery_reconnects_when_the_network_fingerprint_changes)
++{
++    TunnelRecovery recovery;
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("wifi-b", true) == TunnelRecovery::Action::Reconnect);
++}
++
++TEST(tunnel_recovery_does_not_override_a_manual_disconnect)
++{
++    TunnelRecovery recovery;
++    CHECK(recovery.observeNetwork("wifi-a", true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("", true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("wifi-b", false) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeNetwork("wifi-b", false) == TunnelRecovery::Action::None);
++}
++
++TEST(tunnel_recovery_reconnects_after_lock_screen_resume)
++{
++    TunnelRecovery recovery;
++    CHECK(recovery.observeFocus(true, true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeFocus(false, true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeFocus(true, true) == TunnelRecovery::Action::Reconnect);
++    CHECK(recovery.observeFocus(true, true) == TunnelRecovery::Action::None);
++}
++
++TEST(tunnel_recovery_discards_resume_when_the_user_disconnected)
++{
++    TunnelRecovery recovery;
++    CHECK(recovery.observeFocus(false, true) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeFocus(true, false) == TunnelRecovery::Action::None);
++    CHECK(recovery.observeFocus(true, true) == TunnelRecovery::Action::None);
++}
+diff --git a/tests/test_wireguard_endpoint.cpp b/tests/test_wireguard_endpoint.cpp
+index a3872b7..ced3e85 100644
+--- a/tests/test_wireguard_endpoint.cpp
++++ b/tests/test_wireguard_endpoint.cpp
+@@ -10,6 +10,7 @@ using akira::net::buildDnsAaaaQuery;
+ using akira::net::parseDnsAaaaResponse;
+ using akira::net::parseIp4pEndpoint;
+ using akira::net::parseWireGuardEndpoint;
++using akira::net::resolveWireGuardEndpointFingerprint;
+ 
+ TEST(ip4p_decodes_natmap_example)
+ {
+@@ -131,3 +132,18 @@ TEST(dns_aaaa_response_rejects_invalid_messages)
+     std::vector<std::uint8_t> loop{0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 0x1c, 0, 1};
+     CHECK(!parseDnsAaaaResponse(loop, 0x1234));
+ }
++
++TEST(endpoint_fingerprint_tracks_literals_and_ip4p_without_external_dns)
++{
++    const auto ipv4 = resolveWireGuardEndpointFingerprint("192.0.2.10:51820");
++    REQUIRE(ipv4.has_value());
++    CHECK_EQ(*ipv4, std::string("192.0.2.10|51820"));
++
++    const auto ipv6 = resolveWireGuardEndpointFingerprint("[2001:db8::1]:1234");
++    REQUIRE(ipv6.has_value());
++    CHECK_EQ(*ipv6, std::string("2001:db8::1|1234"));
++
++    const auto ip4p = resolveWireGuardEndpointFingerprint("2001::0355:0101:0101");
++    REQUIRE(ip4p.has_value());
++    CHECK_EQ(*ip4p, std::string("1.1.1.1|853"));
++}

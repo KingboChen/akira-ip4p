@@ -2,6 +2,7 @@
 #include "settings/developer_settings.hpp"
 #include "play/chiaki_core.hpp"
 #include "network/tunnel_stack.hpp"
+#include "network/wireguard_endpoint.hpp"
 #include <algorithm>
 #include <array>
 #include <format>
@@ -65,7 +66,6 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
     std::string line;
     std::string section;
     std::string privateKey, publicKey, endpoint, address, presharedKey;
-    uint16_t port = 51820;
     uint16_t keepalive = 25;
     uint16_t mtu = WG_DEFAULT_MTU;
     std::vector<RoutingNetworkProvider::Prefix> allowed;
@@ -120,18 +120,8 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
             publicKey = parseValue(line);
             log::info("WG: found PublicKey");
         } else if (line.find("Endpoint") != std::string::npos) {
-            std::string ep = parseValue(line);
-            log::info("WG: found Endpoint: {}", ep);
-            size_t colonPos = ep.rfind(':');
-            if (colonPos != std::string::npos) {
-                endpoint = ep.substr(0, colonPos);
-                std::string portStr = ep.substr(colonPos + 1);
-                log::info("WG: parsing port: {}", portStr);
-                port = static_cast<uint16_t>(std::stoi(portStr));
-            } else {
-                endpoint = ep;
-            }
-            log::info("WG: endpoint={} port={}", endpoint, port);
+            endpoint = parseValue(line);
+            log::info("WG: found Endpoint: {}", endpoint);
         } else if (line.find("Address") != std::string::npos) {
             address = parseValue(line);
             log::info("WG: found Address: {}", address);
@@ -174,6 +164,15 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
         return false;
     }
 
+    auto parsedEndpoint = akira::net::parseWireGuardEndpoint(endpoint);
+    if (!parsedEndpoint) {
+        lastError = "Invalid Endpoint format";
+        log::error("WG: {}", lastError);
+        return false;
+    }
+    if (parsedEndpoint->fromIp4p)
+        log::info("WG: resolved IP4P endpoint to {}:{}", parsedEndpoint->host, parsedEndpoint->port);
+
     log::info("WG: decoding private key");
     if (wg_key_from_base64(cfg.private_key, privateKey.c_str()) != 0) {
         lastError = "Invalid PrivateKey format";
@@ -194,9 +193,9 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
         return false;
     }
 
-    log::info("WG: setting endpoint host: {}", endpoint);
-    strncpy(cfg.endpoint_host, endpoint.c_str(), sizeof(cfg.endpoint_host) - 1);
-    cfg.endpoint_port = port;
+    log::info("WG: setting endpoint host: {}", parsedEndpoint->host);
+    strncpy(cfg.endpoint_host, parsedEndpoint->host.c_str(), sizeof(cfg.endpoint_host) - 1);
+    cfg.endpoint_port = parsedEndpoint->port;
     cfg.keepalive_interval = keepalive;
     cfg.mtu = mtu;
     if (!presharedKey.empty()) {
@@ -211,6 +210,8 @@ bool WireGuardManager::parseConfigFile(const std::string& path, WgConfig& cfg) {
         cfg.has_preshared_key = 0;
     }
 
+    configHasIp4p = parsedEndpoint->fromIp4p;
+    configuredEndpoint = endpoint;
     tunnelIP = address;
     allowedIps = std::move(allowed);
     log::info("WG: parseConfigFile completed successfully");
@@ -229,6 +230,7 @@ bool WireGuardManager::loadConfig() {
 
 bool WireGuardManager::connect() {
     log::info("WG: connect() entered, acquiring lock");
+    std::string rawEndpoint;
     {
         std::lock_guard<std::mutex> lock(mutex);
         log::info("WG: lock acquired");
@@ -243,7 +245,7 @@ bool WireGuardManager::connect() {
             return false;
         }
 
-        if (!configLoaded) {
+        if (!configLoaded || configHasIp4p) {
             log::info("WG: parsing config file");
             if (!parseConfigFile(CONFIG_PATH, config)) {
                 log::error("WG: parseConfigFile failed: {}", lastError);
@@ -252,9 +254,11 @@ bool WireGuardManager::connect() {
             configLoaded = true;
             log::info("WG: config loaded successfully");
         }
+        rawEndpoint = configuredEndpoint;
         connecting = true;
     }
 
+    auto endpointFingerprint = akira::net::resolveWireGuardEndpointFingerprint(rawEndpoint);
     std::string failure;
     std::shared_ptr<TunnelStack> opened;
 
@@ -301,6 +305,7 @@ bool WireGuardManager::connect() {
     }
     tunnel = handshaking;
     stack = std::move(opened);
+    connectedEndpointFingerprint = endpointFingerprint.value_or("");
     log::info("WG: connected and started successfully");
     connected = true;
     lastError.clear();
@@ -319,7 +324,36 @@ void WireGuardManager::disconnect() {
         wg_close(tunnel);
         tunnel = nullptr;
     }
+    connectedEndpointFingerprint.clear();
     connected = false;
+}
+
+bool WireGuardManager::endpointChanged() {
+    std::string rawEndpoint;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!connected)
+            return false;
+        rawEndpoint = configuredEndpoint;
+    }
+
+    const auto current = akira::net::resolveWireGuardEndpointFingerprint(rawEndpoint);
+    if (!current) {
+        log::warning("WG: endpoint monitoring could not resolve {}; keeping the current tunnel", rawEndpoint);
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!connected)
+        return false;
+    if (connectedEndpointFingerprint.empty()) {
+        connectedEndpointFingerprint = *current;
+        return false;
+    }
+    if (*current == connectedEndpointFingerprint)
+        return false;
+    log::info("WG: endpoint DDNS mapping changed; reconnecting");
+    return true;
 }
 
 bool WireGuardManager::isConnected() const {

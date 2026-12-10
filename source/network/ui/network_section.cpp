@@ -45,6 +45,10 @@ auto NetworkSection::body(composition::Context& context) const -> composition::E
     shown.push_back(rows.link(rows.text("akira/settings/custom_dns"),
         servers.empty() ? rows.text("akira/settings/custom_dns_system") : CustomDns::formatServers(servers), "",
         [edit] { edit->ask(settings::ui::SettingsModel::Entry::Dns); }));
+    const std::string& bypassSsid = model->parts().network.wireGuardBypassSsid();
+    shown.push_back(rows.link(rows.text("akira/settings/wg_bypass_ssid"),
+        bypassSsid.empty() ? rows.text("akira/settings/wg_bypass_ssid_empty") : bypassSsid, "",
+        [edit] { edit->ask(settings::ui::SettingsModel::Entry::WireGuardBypassSsid); }));
     return rows.section(rows.text("akira/settings/network"), std::move(shown));
 }
 

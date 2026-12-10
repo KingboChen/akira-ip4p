@@ -42,7 +42,7 @@ namespace akira::settings::ui {
 class SettingsModel {
 public:
     enum class Detail { None, Mapping, Pad, Logs, DiscoveryLog, Benchmark };
-    enum class Entry { None, Subnet, Dns, UpdateServer };
+    enum class Entry { None, Subnet, Dns, UpdateServer, WireGuardBypassSsid };
 
     struct Parts {
         SettingsStore& store;

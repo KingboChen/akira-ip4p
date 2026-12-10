@@ -198,6 +198,7 @@ auto SettingsModel::initial(Entry entry) const -> std::string
     {
         case Entry::Dns: return network::CustomDns::formatServers(held.network.customDnsServers());
         case Entry::UpdateServer: return held.developer.updateServer();
+        case Entry::WireGuardBypassSsid: return held.network.wireGuardBypassSsid();
         case Entry::Subnet:
         case Entry::None: break;
     }
@@ -213,6 +214,10 @@ void SettingsModel::submit(const std::string& text)
         case Entry::Subnet: accepted = addSubnet(text); break;
         case Entry::Dns: accepted = setDns(text); break;
         case Entry::UpdateServer: simulateUpdate(text); break;
+        case Entry::WireGuardBypassSsid:
+            held.network.setWireGuardBypassSsid(text);
+            commit();
+            break;
         case Entry::None: break;
     }
     state.update([entry, accepted](Status& status) {

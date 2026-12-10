@@ -15,6 +15,7 @@ public:
     auto lastError() const -> std::string override;
     auto connect() -> bool override;
     void disconnect() override;
+    auto endpointChanged() -> bool override;
     void restartSearch() override;
 
 private:
